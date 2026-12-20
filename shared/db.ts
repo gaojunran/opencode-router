@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS bindings (
   router_session_id TEXT NOT NULL UNIQUE,
   directory TEXT,
   was_archived INTEGER NOT NULL DEFAULT 0,
+  previous_permissions TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER
@@ -73,6 +74,10 @@ export const openRouterDb = (options: { readOnly?: boolean; path?: string } = {}
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA foreign_keys = ON');
     db.exec(SCHEMA_SQL);
+    const bindingColumns = db.prepare('PRAGMA table_info(bindings)').all() as unknown as Array<{ name: string }>;
+    if (!bindingColumns.some((column) => column.name === 'previous_permissions')) {
+      db.exec('ALTER TABLE bindings ADD COLUMN previous_permissions TEXT');
+    }
     const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
     if (!row) {
       db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(SCHEMA_VERSION);
@@ -98,6 +103,7 @@ type BindingDbRow = {
   router_session_id: string;
   directory: string | null;
   was_archived: number;
+  previous_permissions: string | null;
   created_at: number;
   updated_at: number;
   last_active_at: number | null;
@@ -111,6 +117,7 @@ const toBinding = (row: BindingDbRow): BindingRow => ({
   routerSessionId: row.router_session_id,
   directory: row.directory,
   wasArchived: row.was_archived === 1,
+  previousPermissions: row.previous_permissions ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   lastActiveAt: row.last_active_at,
@@ -139,8 +146,8 @@ export const getBindingBySession = (db: DatabaseSync, routerSessionId: string): 
 export const insertBinding = (db: DatabaseSync, binding: BindingRow): void => {
   db.prepare(`
     INSERT INTO bindings (
-      id, chat_id, channel, chat_title, router_session_id, directory, was_archived, created_at, updated_at, last_active_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, chat_id, channel, chat_title, router_session_id, directory, was_archived, previous_permissions, created_at, updated_at, last_active_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     binding.id,
     binding.chatId,
@@ -149,6 +156,7 @@ export const insertBinding = (db: DatabaseSync, binding: BindingRow): void => {
     binding.routerSessionId,
     binding.directory,
     binding.wasArchived ? 1 : 0,
+    binding.previousPermissions,
     binding.createdAt,
     binding.updatedAt,
     binding.lastActiveAt,
@@ -231,19 +239,73 @@ type OutboxDbRow = {
   delivered_at: number | null;
 };
 
+export const getTaskById = (db: DatabaseSync, id: string): TaskRow | null => {
+  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskDbRow | undefined;
+  return row ? toTask(row) : null;
+};
+
+export const getTaskByWorkerSession = (db: DatabaseSync, workerSessionId: string): TaskRow | null => {
+  const row = db.prepare('SELECT * FROM tasks WHERE worker_session_id = ?').get(workerSessionId) as unknown as TaskDbRow | undefined;
+  return row ? toTask(row) : null;
+};
+
+export const insertTask = (db: DatabaseSync, task: TaskRow): void => {
+  db.prepare(`
+    INSERT INTO tasks (id, binding_id, router_session_id, worker_session_id, title, status, created_at, updated_at, completed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    task.id,
+    task.bindingId,
+    task.routerSessionId,
+    task.workerSessionId,
+    task.title,
+    task.status,
+    task.createdAt,
+    task.updatedAt,
+    task.completedAt,
+  );
+};
+
+export const updateTaskStatus = (db: DatabaseSync, id: string, status: TaskStatus, updatedAt: number): void => {
+  const completedAt = status === 'running' ? null : updatedAt;
+  db.prepare('UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?').run(status, updatedAt, completedAt, id);
+};
+
+const toOutbox = (row: OutboxDbRow): OutboxRow => ({
+  id: row.id,
+  bindingId: row.binding_id,
+  routerSessionId: row.router_session_id,
+  kind: row.kind,
+  payload: row.payload,
+  idempotencyKey: row.idempotency_key,
+  status: row.status as OutboxStatus,
+  createdAt: row.created_at,
+  deliveredAt: row.delivered_at,
+});
+
+export const getOutboxByKey = (db: DatabaseSync, idempotencyKey: string): OutboxRow | null => {
+  const row = db.prepare('SELECT * FROM outbox WHERE idempotency_key = ?').get(idempotencyKey) as unknown as OutboxDbRow | undefined;
+  return row ? toOutbox(row) : null;
+};
+
+export const insertOutbox = (db: DatabaseSync, row: Omit<OutboxRow, 'status' | 'deliveredAt'>): { row: OutboxRow; inserted: boolean } => {
+  const result = db.prepare(`
+    INSERT OR IGNORE INTO outbox (id, binding_id, router_session_id, kind, payload, idempotency_key, status, created_at, delivered_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+  `).run(row.id, row.bindingId, row.routerSessionId, row.kind, row.payload, row.idempotencyKey, row.createdAt);
+  const stored = getOutboxByKey(db, row.idempotencyKey);
+  if (!stored) throw new Error('outbox insert failed');
+  return { row: stored, inserted: Number(result.changes) > 0 };
+};
+
+export const ackOutbox = (db: DatabaseSync, id: string, deliveredAt: number): boolean => {
+  const result = db.prepare("UPDATE outbox SET status = 'delivered', delivered_at = ? WHERE id = ? AND status = 'pending'").run(deliveredAt, id);
+  return Number(result.changes) > 0;
+};
+
 export const listOutbox = (db: DatabaseSync, filter: { status?: OutboxStatus } = {}): OutboxRow[] => {
   const rows = filter.status
     ? db.prepare('SELECT * FROM outbox WHERE status = ? ORDER BY created_at ASC').all(filter.status) as unknown as OutboxDbRow[]
     : db.prepare('SELECT * FROM outbox ORDER BY created_at ASC').all() as unknown as OutboxDbRow[];
-  return rows.map((row) => ({
-    id: row.id,
-    bindingId: row.binding_id,
-    routerSessionId: row.router_session_id,
-    kind: row.kind,
-    payload: row.payload,
-    idempotencyKey: row.idempotency_key,
-    status: row.status as OutboxStatus,
-    createdAt: row.created_at,
-    deliveredAt: row.delivered_at,
-  }));
+  return rows.map(toOutbox);
 };

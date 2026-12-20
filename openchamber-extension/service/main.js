@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS bindings (
   router_session_id TEXT NOT NULL UNIQUE,
   directory TEXT,
   was_archived INTEGER NOT NULL DEFAULT 0,
+  previous_permissions TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER
@@ -72,6 +73,10 @@ var openRouterDb = (options = {}) => {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
     db.exec(SCHEMA_SQL);
+    const bindingColumns = db.prepare("PRAGMA table_info(bindings)").all();
+    if (!bindingColumns.some((column) => column.name === "previous_permissions")) {
+      db.exec("ALTER TABLE bindings ADD COLUMN previous_permissions TEXT");
+    }
     const row = db.prepare("SELECT version FROM schema_version LIMIT 1").get();
     if (!row) {
       db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(SCHEMA_VERSION);
@@ -95,6 +100,7 @@ var toBinding = (row) => ({
   routerSessionId: row.router_session_id,
   directory: row.directory,
   wasArchived: row.was_archived === 1,
+  previousPermissions: row.previous_permissions ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   lastActiveAt: row.last_active_at

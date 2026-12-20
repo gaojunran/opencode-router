@@ -19,6 +19,7 @@ export type BindingRow = {
   routerSessionId: string;
   directory: string | null;
   wasArchived: boolean;
+  previousPermissions: string | null;
   createdAt: number;
   updatedAt: number;
   lastActiveAt: number | null;
