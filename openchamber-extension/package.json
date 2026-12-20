@@ -1,0 +1,27 @@
+{
+  "name": "opencode-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenChamber panel for OpenCode Router bindings.",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.5.0"
+    },
+    "contributes": {
+      "capabilities": ["sessions"],
+      "panel": {
+        "id": "opencode-router",
+        "name": "Router sessions",
+        "icon": "git-branch",
+        "entry": "panel/index.html"
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host"
+      },
+      "opencodePlugin": "plugin"
+    }
+  }
+}

@@ -179,6 +179,10 @@ worker2 作为 router2 的 child（router2 又是归档 holder2 的 child）时�
 - `/tmp/opencode/phase0/oc-sessions.json`：OpenChamber `/api/session` 实测结果
 - `/tmp/opencode/phase0/dom.html`、CDP 脚本：无头浏览器验证记录
 
+## Phase 1 修订说明
+
+Phase 1 实现“绑定已有 session”时发现 `PATCH /api/session/{id}` 不能修改 `parentID` 或 session id，因此已有 session 无法变成归档 holder 的 `ses_aut_` 子 session。最终方案改为直接归档 router session（`archived: true`）：sidebar 不显示、仍在全局 store 中、`host.openSession` 可打开、解绑恢复；代价是它会出现在 OpenChamber 的 Archive 页面。详见 `docs/phase1-verification.md`。
+
 ## 下一步
 
-进入 Phase 1：仓库脚手架、SQLite schema、绑定/解绑、归档 holder + `ses_aut_` router session 创建、OpenChamber 扩展 panel 列表与 `host.openSession` 实测。
+Phase 1 已完成，进入 Phase 2：router 工具、worker root session、`router_report` / outbox、synthetic 唤醒 router、任务状态与工具拦截。

@@ -1,0 +1,21 @@
+{
+  "name": "opencode-router-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun run build:plugin && bun run build:extension",
+    "build:plugin": "bun build opencode-plugin/src/index.ts --target=node --format=esm --outfile=opencode-plugin/dist/index.js",
+    "build:extension": "bun run build:extension:panel && bun run build:extension:service && bun run build:extension:plugin",
+    "build:extension:panel": "bun build openchamber-extension/panel/main.ts --target=browser --format=iife --minify --outfile=openchamber-extension/panel/main.js",
+    "build:extension:service": "bun build openchamber-extension/service/main.ts --target=node --format=esm --outfile=openchamber-extension/service/main.js",
+    "build:extension:plugin": "bun build opencode-plugin/src/index.ts --target=node --format=esm --outfile=openchamber-extension/plugin/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test tests"
+  },
+  "devDependencies": {
+    "@openchamber/sdk": "2.10.1",
+    "@types/bun": "^1.5.0",
+    "@types/node": "22.18.0",
+    "typescript": "5.9.2"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "opencode-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode plugin that routes group-chat messages to coding-agent worker sessions.",
+  "exports": {
+    ".": "./dist/index.js"
+  }
+}
