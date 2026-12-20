@@ -37,7 +37,7 @@
 | `openchamber-extension/panel/` | OpenChamber 右侧面板（SolidJS 编译为 IIFE） |
 | `openchamber-extension/service/` | OpenChamber host 进程内的只读 HTTP service，读取 SQLite 并返回 `/bindings` |
 | `openchamber-extension/plugin/` | 随扩展分发的插件构建产物与 package 元数据 |
-| `channels/wecom/` | 企业微信智能机器人长连接适配器（WebSocket 客户端、消息格式化、OpenCode RPC 客户端、outbox 投递） |
+| `channels/wecom/` | 企业微信智能机器人长连接适配器库（由插件内嵌启动；WebSocket 客户端、消息格式化、outbox 投递） |
 | `opencode-plugin/dist/` | 独立插件构建产物 |
 | `tests/` | Bun 测试：数据库/迁移、扩展 service、插件运行时（mock ctx）、企微适配器 |
 | `docs/` | Phase 0–3 的实机验证记录 |
@@ -59,7 +59,8 @@ bun test tests
 - `openchamber-extension/plugin/index.js`
 - `openchamber-extension/service/main.js`
 - `openchamber-extension/panel/main.js`
-- `channels/wecom/dist/main.js`
+
+企微适配器代码会被打包进插件产物，不需要单独构建或启动进程。
 
 ### 2. 在 OpenCode 中启用插件
 
@@ -116,38 +117,32 @@ bun test tests
 - 点击一行通过 `host.openSession(routerSessionId)` 打开已归档的 router session；
 - 支持 Refresh；加载中目录切换会由最新请求胜出，错误态会清空旧列表并展示错误信息。
 
-### 5. 企业微信适配器
+### 5. 企业微信适配器（内嵌在插件中）
 
-适配器位于 `channels/wecom`，使用企业微信智能机器人 **API 模式 + 长连接（WebSocket）**，不需要公网回调地址。
+适配器源码位于 `channels/wecom`，但**随 OpenCode 插件一起打包并在插件 `setup` 时自动启动**，不需要单独进程，也不需要配置 OpenCode server 地址、密码或端口。适配器直接调用插件 runtime 的 handlers（`inboundMessage` / `drainOutbox` / `ackOutbox`），不经过 HTTP RPC。
+
+使用企业微信智能机器人 **API 模式 + 长连接（WebSocket）**，不需要公网回调地址。
 
 配置方式（二选一）：
 
-- 环境变量：`WECOM_BOT_ID`、`WECOM_BOT_SECRET`、`OPENCODE_URL`、`OPENCODE_PASSWORD`、`OPENCODE_DIRECTORY`；
-- 配置文件：默认读取 `~/.config/opencode-router/wecom.json`（或 `OPENCODE_ROUTER_WECOM_CONFIG` 指定的路径），格式参考 `channels/wecom/config.example.json`。
+- 环境变量：`WECOM_BOT_ID`、`WECOM_BOT_SECRET`；可选 `WECOM_WS_URL`、`WECOM_POLL_INTERVAL_MS`、`WECOM_HEARTBEAT_INTERVAL_MS`、`WECOM_REQUEST_TIMEOUT_MS`、`OPENCODE_ROUTER_WECOM_CONFIG`、`OPENCODE_ROUTER_WECOM_DEBUG=1`；
+- 配置文件：默认读取 `~/.config/opencode-router/wecom.json`（或 `OPENCODE_ROUTER_WECOM_CONFIG` 指定的路径），格式参考 `channels/wecom/config.example.json`，字段为 `botId`、`secret`、`wsUrl`、`pollIntervalMs`、`heartbeatIntervalMs`、`requestTimeoutMs`。
 
-启动：
-
-```bash
-# 从源码运行
-bun run wecom
-
-# 或运行构建产物
-bun channels/wecom/dist/main.js
-```
+未配置 `botId` / `secret` 时插件正常运行，不启动企微连接。配置后重启/加载 OpenCode 插件即可。
 
 适配器职责：
 
 - 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
-- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；将消息文本（含引用内容）通过 OpenCode RPC `inboundMessage` 转给绑定的 router；`msgid` 作为幂等 `messageId`；
+- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；将消息文本（含引用内容）直接交给插件 runtime 的 `inboundMessage`；`msgid` 作为幂等 `messageId`；
 - 读取消息类型：文本、图文混排（文本 + 图片占位）、语音转文字、图片/文件/视频占位；引用支持 `text` / `mixed` / `voice` / `image` / `file` / `video`；
-- 轮询 OpenCode RPC `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
+- 轮询插件 runtime 的 `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
 - 失败处理：网络/上传等临时错误不 ack，下次轮询重试；文件不存在/为空/超限等永久错误发送错误提示后 ack。
 
-使用流程：先在 OpenCode 中打开一个 worker session，执行 `/router-attach <企微chatid>`；之后在该群/单聊中给机器人发消息即可。群聊的 `chatid` 可在适配器日志中看到（`message chat=...`）。
+使用流程：先在 OpenCode 中打开一个 worker session，执行 `/router-attach <企微chatid>`；之后在该群/单聊中给机器人发消息即可。群聊的 `chatid` 可在插件日志中看到（`[opencode-router:wecom] message chat=...`）。
 
 ## RPC 接口
 
-插件通过 `opencode-router` RPC 暴露控制面（供渠道适配器和工具调用；OpenChamber service 只读 SQLite，不经过 RPC）：
+插件通过 `opencode-router` RPC 暴露控制面（供外部调用方/工具调用；内嵌企微适配器直接调用同一插件 runtime 的 handlers，OpenChamber service 只读 SQLite，均不经过 HTTP RPC）：
 
 | 方法 | 输入 | 说明 |
 | --- | --- | --- |
@@ -260,4 +255,4 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 - `docs/phase2-verification.md`：早期 router-first 模式验证（该模式已删除，仅作历史记录）
 - `docs/phase3-verification.md`：worker-first 模式实机验证
 
-当前测试：`bun test tests` 共 30 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发。
+当前测试：`bun test tests` 共 31 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发和 outbox Markdown 投递。

@@ -1,7 +1,31 @@
 import type { OutboxRow } from '../../../shared/types.ts';
 import { formatWecomInbound } from './format.ts';
-import type { RouterRpc } from './opencode-rpc.ts';
 import type { WecomLogger, WsFrame } from './ws-client.ts';
+
+export type InboundResult = {
+  ok: boolean;
+  error?: string;
+  bindingId?: string;
+  routerSessionId?: string;
+  workerSessionId?: string;
+};
+
+export type DrainOutboxResult = {
+  ok: boolean;
+  outbox: OutboxRow[];
+};
+
+export type AckOutboxResult = {
+  ok: boolean;
+  changed?: boolean;
+  error?: string;
+};
+
+export type RouterRpc = {
+  inboundMessage(input: { chatId: string; text: string; messageId?: string }): Promise<InboundResult>;
+  drainOutbox(input?: { limit?: number; ack?: boolean }): Promise<DrainOutboxResult>;
+  ackOutbox(input: { id: string }): Promise<AckOutboxResult>;
+};
 
 export type WecomClientLike = {
   onMessage(handler: (frame: WsFrame) => void): () => void;
@@ -22,6 +46,11 @@ type OutboxPayload = {
 const isPermanentFileError = (error: unknown): boolean => {
   const message = error instanceof Error ? error.message : String(error);
   return /ENOENT|EISDIR|file is empty|file too large|not a file/i.test(message);
+};
+
+const isPermanentSendError = (error: unknown): boolean => {
+  const message = error instanceof Error ? error.message : String(error);
+  return /invalid chatid|93006/i.test(message);
 };
 
 export const createWecomAdapter = (options: {
@@ -73,15 +102,33 @@ export const createWecomAdapter = (options: {
         await ack(row);
         return;
       }
-      await client.sendMarkdown(chatId, text);
-      await ack(row);
+      try {
+        await client.sendMarkdown(chatId, text);
+        await ack(row);
+      } catch (error) {
+        if (isPermanentSendError(error)) {
+          logger.error(`permanent markdown delivery failure for outbox ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+          await ack(row);
+          return;
+        }
+        throw error;
+      }
       return;
     }
 
     if (row.kind === 'router_failed') {
       const message = typeof payload.error === 'string' && payload.error.trim() ? payload.error.trim() : 'unknown error';
-      await client.sendMarkdown(chatId, `**Router error**\n${message}`);
-      await ack(row);
+      try {
+        await client.sendMarkdown(chatId, `**Router error**\n${message}`);
+        await ack(row);
+      } catch (error) {
+        if (isPermanentSendError(error)) {
+          logger.error(`permanent error-notice delivery failure for outbox ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
+          await ack(row);
+          return;
+        }
+        throw error;
+      }
       return;
     }
 
@@ -105,6 +152,11 @@ export const createWecomAdapter = (options: {
           } catch (noticeError) {
             logger.warn(`failed to send file error notice: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
           }
+          await ack(row);
+          return;
+        }
+        if (isPermanentSendError(error)) {
+          logger.error(`permanent file send failure for outbox ${row.id}: ${error instanceof Error ? error.message : String(error)}`);
           await ack(row);
           return;
         }

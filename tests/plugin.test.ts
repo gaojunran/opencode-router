@@ -2,13 +2,32 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { ServerWebSocket } from 'bun';
 import plugin, { createRouterRuntime, type PluginContext } from '../opencode-plugin/src/index.ts';
-import { getBindingByChat, getOutboxByKey, listOutbox, listPendingWakes, openRouterDb } from '../shared/db.ts';
+import { getBindingByChat, getOutboxByKey, insertOutbox, listOutbox, listPendingWakes, openRouterDb } from '../shared/db.ts';
 
 const dirs: string[] = [];
 const originalDb = process.env.OPENCODE_ROUTER_DB;
 const originalHome = process.env.HOME;
+const originalWecomEnv = {
+  config: process.env.OPENCODE_ROUTER_WECOM_CONFIG,
+  botId: process.env.WECOM_BOT_ID,
+  secret: process.env.WECOM_BOT_SECRET,
+};
 const DB_SYMBOL = Symbol.for('opencode-router.db');
+
+const restoreEnv = (key: string, value: string | undefined): void => {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+};
+
+const waitFor = async (predicate: () => boolean, timeoutMs = 3000): Promise<void> => {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+};
 
 const assistant = (id: string, text = '', completed = true) => ({
   id,
@@ -168,15 +187,19 @@ beforeEach(() => {
   dirs.push(dir);
   process.env.HOME = dir;
   process.env.OPENCODE_ROUTER_DB = tempDbPath();
+  delete process.env.OPENCODE_ROUTER_WECOM_CONFIG;
+  delete process.env.WECOM_BOT_ID;
+  delete process.env.WECOM_BOT_SECRET;
   delete (globalThis as Record<symbol, unknown>)[DB_SYMBOL];
 });
 
 afterEach(() => {
   delete (globalThis as Record<symbol, unknown>)[DB_SYMBOL];
-  if (originalDb === undefined) delete process.env.OPENCODE_ROUTER_DB;
-  else process.env.OPENCODE_ROUTER_DB = originalDb;
-  if (originalHome === undefined) delete process.env.HOME;
-  else process.env.HOME = originalHome;
+  restoreEnv('OPENCODE_ROUTER_DB', originalDb);
+  restoreEnv('HOME', originalHome);
+  restoreEnv('OPENCODE_ROUTER_WECOM_CONFIG', originalWecomEnv.config);
+  restoreEnv('WECOM_BOT_ID', originalWecomEnv.botId);
+  restoreEnv('WECOM_BOT_SECRET', originalWecomEnv.secret);
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -519,6 +542,96 @@ describe('plugin runtime: RPC and hooks', () => {
       await expect(executeHook({ tool: 'shell', sessionID: 'ses_worker', agent: 'build' })).resolves.toBeUndefined();
     } finally {
       cleanup();
+    }
+  });
+});
+
+describe('plugin setup embeds the WeCom adapter', () => {
+  test('starts from config file, forwards inbound quotes to router, and sends markdown from outbox without OpenCode server config', async () => {
+    const frames: Array<Record<string, any>> = [];
+    const holder: { ws: ServerWebSocket<unknown> | null } = { ws: null };
+    const server = Bun.serve({
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined;
+        return new Response('ok');
+      },
+      websocket: {
+        open(ws) {
+          holder.ws = ws;
+        },
+        message(ws, message) {
+          const frame = JSON.parse(typeof message === 'string' ? message : Buffer.from(message).toString('utf8')) as Record<string, any>;
+          frames.push(frame);
+          const reqId = frame.headers?.req_id;
+          if (!reqId) return;
+          ws.send(JSON.stringify({ headers: { req_id: reqId }, errcode: 0, errmsg: 'ok' }));
+        },
+      },
+    });
+    const configDir = mkdtempSync(join(tmpdir(), 'opencode-router-wecom-embed-'));
+    dirs.push(configDir);
+    const configPath = join(configDir, 'wecom.json');
+    writeFileSync(configPath, JSON.stringify({
+      botId: 'bot-embed',
+      secret: 'secret-embed',
+      wsUrl: `ws://127.0.0.1:${server.port}`,
+      pollIntervalMs: 30,
+    }));
+    process.env.OPENCODE_ROUTER_WECOM_CONFIG = configPath;
+
+    const mock = createMock();
+    const cleanup = await (plugin as { setup: (ctx: PluginContext) => Promise<() => void> }).setup(mock.ctx);
+    try {
+      await waitFor(() => frames.some((frame) => frame.cmd === 'aibot_subscribe'));
+      expect(frames.find((frame) => frame.cmd === 'aibot_subscribe')?.body).toEqual({
+        bot_id: 'bot-embed',
+        secret: 'secret-embed',
+      });
+
+      const attachCommand = mock.state.commands.find((command) => command.name === 'router-attach')!;
+      await attachCommand.execute({ sessionID: 'ses_worker', prompt: { text: 'chat:embed' } });
+      const binding = getBindingByChat(openRouterDb(), 'chat:embed')!;
+
+      holder.ws?.send(JSON.stringify({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_embed_1' },
+        body: {
+          msgid: 'm_embed_1',
+          chatid: 'chat:embed',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: 'hello embed' },
+          quote: { msgtype: 'text', text: { content: 'quoted embed' } },
+        },
+      }));
+      await waitFor(() => mock.state.prompts.some((prompt) => prompt.sessionID === binding.routerSessionId));
+      const prompt = mock.state.prompts.find((item) => item.sessionID === binding.routerSessionId)!;
+      expect(prompt.text).toBe('[引用消息]\nquoted embed\n\nhello embed');
+      expect(prompt.id).toMatch(/^msg_im_/);
+
+      insertOutbox(openRouterDb(), {
+        id: 'out_embed_1',
+        bindingId: binding.id,
+        routerSessionId: binding.routerSessionId,
+        kind: 'router_reply',
+        payload: JSON.stringify({ chatId: 'chat:embed', text: '**embed reply**' }),
+        idempotencyKey: 'router_reply:embed_1',
+        createdAt: Date.now(),
+      });
+      await waitFor(() => frames.some((frame) => frame.cmd === 'aibot_send_msg' && frame.body?.msgtype === 'markdown'));
+      const sendFrame = frames.find((frame) => frame.cmd === 'aibot_send_msg' && frame.body?.msgtype === 'markdown');
+      expect(sendFrame?.body).toEqual({
+        chatid: 'chat:embed',
+        msgtype: 'markdown',
+        markdown: { content: '**embed reply**' },
+      });
+      await waitFor(() => listOutbox(openRouterDb(), { status: 'pending' }).length === 0);
+      expect(listOutbox(openRouterDb(), { status: 'delivered' }).map((row) => row.id)).toContain('out_embed_1');
+    } finally {
+      cleanup();
+      server.stop(true);
     }
   });
 });

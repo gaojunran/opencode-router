@@ -30,6 +30,15 @@ import {
   type BindingRow,
   type OutboxStatus,
 } from '../../shared/types.ts';
+import {
+  createWecomAdapter,
+  type AckOutboxResult,
+  type DrainOutboxResult,
+  type InboundResult,
+  type RouterRpc,
+} from '../../channels/wecom/src/adapter.ts';
+import { loadWecomConfig } from '../../channels/wecom/src/config.ts';
+import { WeComWsClient, type WecomLogger } from '../../channels/wecom/src/ws-client.ts';
 
 const PLUGIN_ID = 'opencode-router';
 const PLUGIN_VERSION = '0.3.0';
@@ -987,8 +996,48 @@ export default {
 
     const controller = runtime.startEventLoop();
     void runtime.flushPendingWakes();
+
+    let wecomAdapter: ReturnType<typeof createWecomAdapter> | null = null;
+    try {
+      const wecomConfig = loadWecomConfig();
+      if (wecomConfig) {
+        const wecomLogger: WecomLogger = {
+          info: (message) => console.log(`[opencode-router:wecom] ${message}`),
+          warn: (message) => console.warn(`[opencode-router:wecom] ${message}`),
+          error: (message) => console.error(`[opencode-router:wecom] ${message}`),
+          debug: process.env.OPENCODE_ROUTER_WECOM_DEBUG === '1'
+            ? (message) => console.debug(`[opencode-router:wecom] ${message}`)
+            : undefined,
+        };
+        const client = new WeComWsClient({
+          botId: wecomConfig.botId,
+          secret: wecomConfig.secret,
+          wsUrl: wecomConfig.wsUrl,
+          heartbeatIntervalMs: wecomConfig.heartbeatIntervalMs,
+          requestTimeoutMs: wecomConfig.requestTimeoutMs,
+          logger: wecomLogger,
+        });
+        const localRpc: RouterRpc = {
+          inboundMessage: async (input) => await runtime.handlers.inboundMessage(input) as InboundResult,
+          drainOutbox: async (input = {}) => await runtime.handlers.drainOutbox(input) as DrainOutboxResult,
+          ackOutbox: async (input) => await runtime.handlers.ackOutbox(input) as AckOutboxResult,
+        };
+        wecomAdapter = createWecomAdapter({
+          client,
+          rpc: localRpc,
+          logger: wecomLogger,
+          pollIntervalMs: wecomConfig.pollIntervalMs,
+        });
+        wecomAdapter.start();
+        wecomLogger.info(`adapter started for bot ${wecomConfig.botId.slice(0, 8)}…`);
+      }
+    } catch (error) {
+      console.error(`[opencode-router] failed to start WeCom adapter: ${errorOf(error)}`);
+    }
+
     return () => {
       controller.abort();
+      wecomAdapter?.stop();
     };
   },
 };

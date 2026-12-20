@@ -6,9 +6,6 @@ export type WecomConfig = {
   botId: string;
   secret: string;
   wsUrl: string;
-  opencodeUrl: string;
-  opencodePassword: string;
-  directory: string | undefined;
   pollIntervalMs: number;
   heartbeatIntervalMs: number;
   requestTimeoutMs: number;
@@ -18,16 +15,12 @@ type RawConfig = {
   botId?: unknown;
   secret?: unknown;
   wsUrl?: unknown;
-  opencodeUrl?: unknown;
-  opencodePassword?: unknown;
-  directory?: unknown;
   pollIntervalMs?: unknown;
   heartbeatIntervalMs?: unknown;
   requestTimeoutMs?: unknown;
 };
 
 const DEFAULT_WS_URL = 'wss://openws.work.weixin.qq.com';
-const DEFAULT_OPENCODE_URL = 'http://127.0.0.1:4096';
 
 export const defaultWecomConfigPath = (): string => {
   const base = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
@@ -52,22 +45,22 @@ const pickPositiveNumber = (value: unknown, fallback: number): number => {
   return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : fallback;
 };
 
-export const loadWecomConfig = (env: NodeJS.ProcessEnv = process.env): WecomConfig => {
+/**
+ * Returns null when WeCom is not configured, so the plugin can run without a channel.
+ */
+export const loadWecomConfig = (env: NodeJS.ProcessEnv = process.env): WecomConfig | null => {
   const configPath = pickString(env.OPENCODE_ROUTER_WECOM_CONFIG) || defaultWecomConfigPath();
   const file = readConfigFile(configPath);
   const botId = pickString(env.WECOM_BOT_ID) || pickString(file.botId);
   const secret = pickString(env.WECOM_BOT_SECRET) || pickString(file.secret);
+  if (!botId && !secret) return null;
   if (!botId || !secret) {
-    throw new Error(`missing WeCom botId/secret (set WECOM_BOT_ID/WECOM_BOT_SECRET or create ${configPath})`);
+    throw new Error(`missing WeCom botId or secret (check WECOM_BOT_ID/WECOM_BOT_SECRET or ${configPath})`);
   }
-  const directory = pickString(env.OPENCODE_DIRECTORY) || pickString(file.directory);
   return {
     botId,
     secret,
     wsUrl: pickString(env.WECOM_WS_URL) || pickString(file.wsUrl) || DEFAULT_WS_URL,
-    opencodeUrl: pickString(env.OPENCODE_URL) || pickString(file.opencodeUrl) || DEFAULT_OPENCODE_URL,
-    opencodePassword: pickString(env.OPENCODE_PASSWORD) || pickString(file.opencodePassword),
-    directory: directory || undefined,
     pollIntervalMs: pickPositiveNumber(env.WECOM_POLL_INTERVAL_MS ?? file.pollIntervalMs, 1000),
     heartbeatIntervalMs: pickPositiveNumber(env.WECOM_HEARTBEAT_INTERVAL_MS ?? file.heartbeatIntervalMs, 30_000),
     requestTimeoutMs: pickPositiveNumber(env.WECOM_REQUEST_TIMEOUT_MS ?? file.requestTimeoutMs, 10_000),

@@ -3,9 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
-import { createWecomAdapter, type WecomClientLike } from '../channels/wecom/src/adapter.ts';
+import { createWecomAdapter, type RouterRpc, type WecomClientLike } from '../channels/wecom/src/adapter.ts';
 import { formatWecomInbound } from '../channels/wecom/src/format.ts';
-import type { RouterRpc } from '../channels/wecom/src/opencode-rpc.ts';
 import { splitUtf8, WeComWsClient, type WecomLogger, type WsFrame } from '../channels/wecom/src/ws-client.ts';
 
 const dirs: string[] = [];
@@ -195,6 +194,10 @@ describe('wecom adapter', () => {
       fake.setSendMarkdownError(new Error('WebSocket not connected'));
       await adapter.processOutboxOnce();
       expect(fake.acked).toEqual(['o1']);
+
+      fake.setSendMarkdownError(new Error('WeCom error 93006: invalid chatid'));
+      await adapter.processOutboxOnce();
+      expect(fake.acked).toEqual(['o1', 'o2']);
     } finally {
       adapter.stop();
     }
