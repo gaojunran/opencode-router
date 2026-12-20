@@ -140,7 +140,7 @@ bun test tests
 适配器职责：
 
 - 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
-- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；以 `/attach`、`/detach`、`/status`、`/help` 开头的消息交给插件 runtime 的 `handleCommand`，直接以 Markdown 回复；其他消息文本（含引用内容）交给 `inboundMessage`；`msgid` 作为幂等 `messageId`；
+- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；以 `/attach`、`/detach`、`/status`、`/help` 开头的消息（群聊中可带前置 `@机器人` 提及，如 `@junran 的小助手 /attach ses_xxx`）会先剥离提及，再交给插件 runtime 的 `handleCommand`，直接以 Markdown 回复；其他消息文本（含引用内容）交给 `inboundMessage`；`msgid` 作为幂等 `messageId`；
 - 读取消息类型：文本、图文混排（文本 + 图片占位）、语音转文字、图片/文件/视频占位；引用支持 `text` / `mixed` / `voice` / `image` / `file` / `video`；
 - 轮询插件 runtime 的 `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
 - 失败处理：网络/上传等临时错误不 ack，下次轮询重试；文件不存在/为空/超限等永久错误发送错误提示后 ack。
@@ -272,4 +272,4 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 - `docs/phase2-verification.md`：早期 router-first 模式验证（该模式已删除，仅作历史记录）
 - `docs/phase3-verification.md`：worker-first 模式实机验证
 
-当前测试：`bun test tests` 共 33 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox、企微侧斜杠命令）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发、斜杠命令路由和 outbox Markdown 投递。
+当前测试：`bun test tests` 共 34 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox、企微侧斜杠命令）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发、斜杠命令路由（含 @机器人 提及剥离）和 outbox Markdown 投递。

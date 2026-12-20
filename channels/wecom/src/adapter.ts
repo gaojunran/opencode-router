@@ -34,11 +34,20 @@ export type RouterRpc = {
   handleCommand(input: { chatId: string; text: string; messageId?: string }): Promise<CommandResult>;
 };
 
-const CHAT_COMMANDS = new Set(['/attach', '/detach', '/status', '/help']);
+const CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help))(?=\s|$)/i;
 
-export const isChatCommand = (text: string): boolean => {
-  const first = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
-  return CHAT_COMMANDS.has(first);
+/**
+ * WeCom group text content includes the leading @bot mention (e.g.
+ * "@junran 的小助手 /attach ses_xxx"). Strip that mention and return a clean
+ * command string for the plugin, or null when the message is not a command.
+ */
+export const extractChatCommand = (text: string): string | null => {
+  const trimmed = text.trim();
+  const match = trimmed.match(CHAT_COMMAND_RE);
+  if (!match) return null;
+  const command = match[1].toLowerCase();
+  const args = trimmed.slice(match[0].length).trim();
+  return args ? `${command} ${args}` : command;
 };
 
 export type WecomClientLike = {
@@ -228,11 +237,14 @@ export const createWecomAdapter = (options: {
       return;
     }
     logger.info(`message chat=${inbound.chatId} type=${inbound.msgtype} msgid=${inbound.messageId} from=${inbound.from ?? 'unknown'}`);
-    if (isChatCommand(inbound.text)) {
+    logger.debug?.(`message text chat=${inbound.chatId} ${JSON.stringify(inbound.text.slice(0, 300))}`);
+    const command = extractChatCommand(inbound.text);
+    if (command) {
+      logger.info(`command chat=${inbound.chatId} text=${JSON.stringify(command.slice(0, 100))}`);
       try {
         const result = await rpc.handleCommand({
           chatId: inbound.chatId,
-          text: inbound.text,
+          text: command,
           messageId: inbound.messageId,
         });
         const reply = result.reply?.trim() || (result.ok ? '' : `命令执行失败：${result.error ?? 'unknown error'}`);

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
-import { createWecomAdapter, type RouterRpc, type WecomClientLike } from '../channels/wecom/src/adapter.ts';
+import { createWecomAdapter, extractChatCommand, type RouterRpc, type WecomClientLike } from '../channels/wecom/src/adapter.ts';
 import { formatWecomInbound } from '../channels/wecom/src/format.ts';
 import { splitUtf8, WeComWsClient, type WecomLogger, type WsFrame } from '../channels/wecom/src/ws-client.ts';
 
@@ -75,6 +75,17 @@ describe('wecom message formatting', () => {
     expect(single?.text).toBe('[引用消息]\n[文件]\n\n[文件: a.pdf]');
 
     expect(formatWecomInbound({ msgtype: 'text', text: { content: 'no sender' } })).toBeNull();
+  });
+});
+
+describe('wecom chat command extraction', () => {
+  test('extracts commands with or without a leading @mention', () => {
+    expect(extractChatCommand('/attach ses_123')).toBe('/attach ses_123');
+    expect(extractChatCommand('@junran 的小助手 /attach ses_123')).toBe('/attach ses_123');
+    expect(extractChatCommand('@bot /status')).toBe('/status');
+    expect(extractChatCommand('@bot /help')).toBe('/help');
+    expect(extractChatCommand('@bot /detach')).toBe('/detach');
+    expect(extractChatCommand('hello /attach ses_123')).toBeNull();
   });
 });
 
@@ -182,6 +193,22 @@ describe('wecom adapter', () => {
       expect(fake.inboundCalls).toEqual([]);
       expect(fake.sentMarkdown).toEqual([{ chatId: 'chat:1', content: '已绑定当前会话' }]);
 
+      // WeCom group messages include the leading @bot mention, including names with spaces.
+      await adapter.handleFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_cmd_mention' },
+        body: {
+          msgid: 'm_cmd_mention',
+          chatid: 'chat:1',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: '@junran 的小助手 /status' },
+        },
+      });
+      expect(fake.commandCalls[1]).toEqual({ chatId: 'chat:1', text: '/status', messageId: 'm_cmd_mention' });
+      expect(fake.sentMarkdown).toHaveLength(2);
+
       await adapter.handleFrame({
         cmd: 'aibot_msg_callback',
         headers: { req_id: 'cb_normal' },
@@ -194,7 +221,7 @@ describe('wecom adapter', () => {
           text: { content: '普通消息 /attach 不算命令' },
         },
       });
-      expect(fake.commandCalls).toHaveLength(1);
+      expect(fake.commandCalls).toHaveLength(2);
       expect(fake.inboundCalls).toHaveLength(1);
     } finally {
       adapter.stop();
