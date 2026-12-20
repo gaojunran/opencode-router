@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
-import plugin, { createRouterRuntime, type PluginContext } from '../opencode-plugin/src/index.ts';
+import plugin, { createRouterRuntime, stopEmbeddedWecomForTests, type PluginContext } from '../opencode-plugin/src/index.ts';
 import { getBindingByChat, getOutboxByKey, insertOutbox, listOutbox, listPendingWakes, openRouterDb } from '../shared/db.ts';
 
 const dirs: string[] = [];
@@ -194,6 +194,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stopEmbeddedWecomForTests();
   delete (globalThis as Record<symbol, unknown>)[DB_SYMBOL];
   restoreEnv('OPENCODE_ROUTER_DB', originalDb);
   restoreEnv('HOME', originalHome);
@@ -547,7 +548,7 @@ describe('plugin runtime: RPC and hooks', () => {
 });
 
 describe('plugin setup embeds the WeCom adapter', () => {
-  test('starts from config file, forwards inbound quotes to router, and sends markdown from outbox without OpenCode server config', async () => {
+  test('starts from config file, survives plugin cleanup/location eviction, reuses one connection across instances, and sends markdown', async () => {
     const frames: Array<Record<string, any>> = [];
     const holder: { ws: ServerWebSocket<unknown> | null } = { ws: null };
     const server = Bun.serve({
@@ -581,8 +582,10 @@ describe('plugin setup embeds the WeCom adapter', () => {
     process.env.OPENCODE_ROUTER_WECOM_CONFIG = configPath;
 
     const mock = createMock();
-    const cleanup = await (plugin as { setup: (ctx: PluginContext) => Promise<() => void> }).setup(mock.ctx);
+    let cleanup: (() => void) | null = null;
+    let cleanup2: (() => void) | null = null;
     try {
+      cleanup = await (plugin as { setup: (ctx: PluginContext) => Promise<() => void> }).setup(mock.ctx);
       await waitFor(() => frames.some((frame) => frame.cmd === 'aibot_subscribe'));
       expect(frames.find((frame) => frame.cmd === 'aibot_subscribe')?.body).toEqual({
         bot_id: 'bot-embed',
@@ -592,6 +595,18 @@ describe('plugin setup embeds the WeCom adapter', () => {
       const attachCommand = mock.state.commands.find((command) => command.name === 'router-attach')!;
       await attachCommand.execute({ sessionID: 'ses_worker', prompt: { text: 'chat:embed' } });
       const binding = getBindingByChat(openRouterDb(), 'chat:embed')!;
+
+      // Simulate OpenCode evicting the idle location: its plugin cleanup runs.
+      cleanup();
+      cleanup = null;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+      expect(frames.filter((frame) => frame.cmd === 'aibot_subscribe')).toHaveLength(1);
+
+      // A second location loads the same plugin in the same server process.
+      const mock2 = createMock();
+      cleanup2 = await (plugin as { setup: (ctx: PluginContext) => Promise<() => void> }).setup(mock2.ctx);
+      await new Promise((resolveWait) => setTimeout(resolveWait, 80));
+      expect(frames.filter((frame) => frame.cmd === 'aibot_subscribe')).toHaveLength(1);
 
       holder.ws?.send(JSON.stringify({
         cmd: 'aibot_msg_callback',
@@ -606,8 +621,8 @@ describe('plugin setup embeds the WeCom adapter', () => {
           quote: { msgtype: 'text', text: { content: 'quoted embed' } },
         },
       }));
-      await waitFor(() => mock.state.prompts.some((prompt) => prompt.sessionID === binding.routerSessionId));
-      const prompt = mock.state.prompts.find((item) => item.sessionID === binding.routerSessionId)!;
+      await waitFor(() => mock2.state.prompts.some((prompt) => prompt.sessionID === binding.routerSessionId));
+      const prompt = mock2.state.prompts.find((item) => item.sessionID === binding.routerSessionId)!;
       expect(prompt.text).toBe('[引用消息]\nquoted embed\n\nhello embed');
       expect(prompt.id).toMatch(/^msg_im_/);
 
@@ -630,7 +645,9 @@ describe('plugin setup embeds the WeCom adapter', () => {
       await waitFor(() => listOutbox(openRouterDb(), { status: 'pending' }).length === 0);
       expect(listOutbox(openRouterDb(), { status: 'delivered' }).map((row) => row.id)).toContain('out_embed_1');
     } finally {
-      cleanup();
+      cleanup?.();
+      cleanup2?.();
+      stopEmbeddedWecomForTests();
       server.stop(true);
     }
   });

@@ -1078,6 +1078,20 @@ Your responsibilities:
 If nothing should be sent to the group, produce no final text.`;
 var DB_SYMBOL = Symbol.for("opencode-router.db");
 var globalState = globalThis;
+var WECOM_RUNTIME_SYMBOL = Symbol.for("opencode-router.wecom");
+var wecomState = () => {
+  const host = globalThis;
+  if (!host[WECOM_RUNTIME_SYMBOL]) {
+    host[WECOM_RUNTIME_SYMBOL] = { adapter: null, ctx: null };
+  }
+  return host[WECOM_RUNTIME_SYMBOL];
+};
+var stopEmbeddedWecomForTests = () => {
+  const state = wecomState();
+  state.adapter?.stop();
+  state.adapter = null;
+  state.ctx = null;
+};
 var getDb = () => {
   if (!globalState[DB_SYMBOL]) {
     const path = resolveRouterDbPath();
@@ -1822,6 +1836,84 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
     startEventLoop
   };
 };
+var createEmbeddedWecomRpc = () => ({
+  inboundMessage: async (input) => {
+    const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
+    const text = typeof input.text === "string" ? input.text.trim() : "";
+    const messageId = typeof input.messageId === "string" && input.messageId.trim() ? input.messageId.trim() : undefined;
+    if (!chatId || !text)
+      return { ok: false, error: "chatId and text are required" };
+    const ctx = wecomState().ctx;
+    if (!ctx)
+      return { ok: false, error: "plugin_not_ready" };
+    const db = getDb();
+    const binding = getBindingByChat(db, chatId);
+    if (!binding)
+      return { ok: false, error: "chat_not_bound" };
+    updateBindingLastActive(db, binding.id, Date.now());
+    try {
+      await ctx.session.prompt({
+        sessionID: binding.routerSessionId,
+        text,
+        ...messageId ? { id: deterministicMessageId("im", messageId) } : {}
+      });
+    } catch (error) {
+      return { ok: false, error: `router_prompt_failed: ${errorOf(error)}` };
+    }
+    return {
+      ok: true,
+      bindingId: binding.id,
+      routerSessionId: binding.routerSessionId,
+      workerSessionId: binding.workerSessionId
+    };
+  },
+  drainOutbox: async (input = {}) => {
+    const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0 ? Math.floor(input.limit) : 100;
+    return { ok: true, outbox: drainOutboxRows(getDb(), limit, input.ack === true) };
+  },
+  ackOutbox: async (input) => {
+    const id = typeof input.id === "string" ? input.id.trim() : "";
+    if (!id)
+      return { ok: false, error: "id is required" };
+    return { ok: true, changed: ackOutbox(getDb(), id, Date.now()) };
+  }
+});
+var startEmbeddedWecom = (ctx) => {
+  const state = wecomState();
+  state.ctx = ctx;
+  if (state.adapter)
+    return;
+  try {
+    const wecomConfig = loadWecomConfig();
+    if (!wecomConfig)
+      return;
+    const wecomLogger = {
+      info: (message) => console.log(`[opencode-router:wecom] ${message}`),
+      warn: (message) => console.warn(`[opencode-router:wecom] ${message}`),
+      error: (message) => console.error(`[opencode-router:wecom] ${message}`),
+      debug: process.env.OPENCODE_ROUTER_WECOM_DEBUG === "1" ? (message) => console.debug(`[opencode-router:wecom] ${message}`) : undefined
+    };
+    const client = new WeComWsClient({
+      botId: wecomConfig.botId,
+      secret: wecomConfig.secret,
+      wsUrl: wecomConfig.wsUrl,
+      heartbeatIntervalMs: wecomConfig.heartbeatIntervalMs,
+      requestTimeoutMs: wecomConfig.requestTimeoutMs,
+      logger: wecomLogger
+    });
+    const adapter = createWecomAdapter({
+      client,
+      rpc: createEmbeddedWecomRpc(),
+      logger: wecomLogger,
+      pollIntervalMs: wecomConfig.pollIntervalMs
+    });
+    state.adapter = adapter;
+    adapter.start();
+    wecomLogger.info(`adapter started for bot ${wecomConfig.botId.slice(0, 8)}…`);
+  } catch (error) {
+    console.error(`[opencode-router] failed to start WeCom adapter: ${errorOf(error)}`);
+  }
+};
 var src_default = {
   id: PLUGIN_ID,
   setup: async (ctx) => {
@@ -1868,48 +1960,14 @@ var src_default = {
     }
     const controller = runtime.startEventLoop();
     runtime.flushPendingWakes();
-    let wecomAdapter = null;
-    try {
-      const wecomConfig = loadWecomConfig();
-      if (wecomConfig) {
-        const wecomLogger = {
-          info: (message) => console.log(`[opencode-router:wecom] ${message}`),
-          warn: (message) => console.warn(`[opencode-router:wecom] ${message}`),
-          error: (message) => console.error(`[opencode-router:wecom] ${message}`),
-          debug: process.env.OPENCODE_ROUTER_WECOM_DEBUG === "1" ? (message) => console.debug(`[opencode-router:wecom] ${message}`) : undefined
-        };
-        const client = new WeComWsClient({
-          botId: wecomConfig.botId,
-          secret: wecomConfig.secret,
-          wsUrl: wecomConfig.wsUrl,
-          heartbeatIntervalMs: wecomConfig.heartbeatIntervalMs,
-          requestTimeoutMs: wecomConfig.requestTimeoutMs,
-          logger: wecomLogger
-        });
-        const localRpc = {
-          inboundMessage: async (input) => await runtime.handlers.inboundMessage(input),
-          drainOutbox: async (input = {}) => await runtime.handlers.drainOutbox(input),
-          ackOutbox: async (input) => await runtime.handlers.ackOutbox(input)
-        };
-        wecomAdapter = createWecomAdapter({
-          client,
-          rpc: localRpc,
-          logger: wecomLogger,
-          pollIntervalMs: wecomConfig.pollIntervalMs
-        });
-        wecomAdapter.start();
-        wecomLogger.info(`adapter started for bot ${wecomConfig.botId.slice(0, 8)}…`);
-      }
-    } catch (error) {
-      console.error(`[opencode-router] failed to start WeCom adapter: ${errorOf(error)}`);
-    }
+    startEmbeddedWecom(ctx);
     return () => {
       controller.abort();
-      wecomAdapter?.stop();
     };
   }
 };
 export {
   createRouterRuntime,
-  src_default as default
+  src_default as default,
+  stopEmbeddedWecomForTests
 };

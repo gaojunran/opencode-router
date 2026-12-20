@@ -32,9 +32,6 @@ import {
 } from '../../shared/types.ts';
 import {
   createWecomAdapter,
-  type AckOutboxResult,
-  type DrainOutboxResult,
-  type InboundResult,
   type RouterRpc,
 } from '../../channels/wecom/src/adapter.ts';
 import { loadWecomConfig } from '../../channels/wecom/src/config.ts';
@@ -71,6 +68,27 @@ If nothing should be sent to the group, produce no final text.`;
 
 const DB_SYMBOL = Symbol.for('opencode-router.db');
 const globalState = globalThis as typeof globalThis & { [DB_SYMBOL]?: DatabaseSync };
+const WECOM_RUNTIME_SYMBOL = Symbol.for('opencode-router.wecom');
+
+type EmbeddedWecomState = {
+  adapter: ReturnType<typeof createWecomAdapter> | null;
+  ctx: PluginContext | null;
+};
+
+const wecomState = (): EmbeddedWecomState => {
+  const host = globalThis as typeof globalThis & { [WECOM_RUNTIME_SYMBOL]?: EmbeddedWecomState };
+  if (!host[WECOM_RUNTIME_SYMBOL]) {
+    host[WECOM_RUNTIME_SYMBOL] = { adapter: null, ctx: null };
+  }
+  return host[WECOM_RUNTIME_SYMBOL];
+};
+
+export const stopEmbeddedWecomForTests = (): void => {
+  const state = wecomState();
+  state.adapter?.stop();
+  state.adapter = null;
+  state.ctx = null;
+};
 
 const getDb = (): DatabaseSync => {
   if (!globalState[DB_SYMBOL]) {
@@ -946,6 +964,88 @@ export const createRouterRuntime = (ctx: PluginContext) => {
   };
 };
 
+const createEmbeddedWecomRpc = (): RouterRpc => ({
+  inboundMessage: async (input) => {
+    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+    const text = typeof input.text === 'string' ? input.text.trim() : '';
+    const messageId = typeof input.messageId === 'string' && input.messageId.trim() ? input.messageId.trim() : undefined;
+    if (!chatId || !text) return { ok: false, error: 'chatId and text are required' };
+    const ctx = wecomState().ctx;
+    if (!ctx) return { ok: false, error: 'plugin_not_ready' };
+    const db = getDb();
+    const binding = getBindingByChat(db, chatId);
+    if (!binding) return { ok: false, error: 'chat_not_bound' };
+    updateBindingLastActive(db, binding.id, Date.now());
+    try {
+      await ctx.session.prompt({
+        sessionID: binding.routerSessionId,
+        text,
+        ...(messageId ? { id: deterministicMessageId('im', messageId) } : {}),
+      });
+    } catch (error) {
+      return { ok: false, error: `router_prompt_failed: ${errorOf(error)}` };
+    }
+    return {
+      ok: true,
+      bindingId: binding.id,
+      routerSessionId: binding.routerSessionId,
+      workerSessionId: binding.workerSessionId,
+    };
+  },
+  drainOutbox: async (input = {}) => {
+    const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0 ? Math.floor(input.limit) : 100;
+    return { ok: true, outbox: drainOutboxRows(getDb(), limit, input.ack === true) };
+  },
+  ackOutbox: async (input) => {
+    const id = typeof input.id === 'string' ? input.id.trim() : '';
+    if (!id) return { ok: false, error: 'id is required' };
+    return { ok: true, changed: ackOutbox(getDb(), id, Date.now()) };
+  },
+});
+
+/**
+ * The WeCom connection belongs to the OpenCode server process, not to one
+ * location-scoped plugin instance. Locations are evicted after idle time and
+ * multiple locations can load this plugin, so the adapter is a process-wide
+ * singleton whose RPC always uses the latest live plugin context.
+ */
+const startEmbeddedWecom = (ctx: PluginContext): void => {
+  const state = wecomState();
+  state.ctx = ctx;
+  if (state.adapter) return;
+  try {
+    const wecomConfig = loadWecomConfig();
+    if (!wecomConfig) return;
+    const wecomLogger: WecomLogger = {
+      info: (message) => console.log(`[opencode-router:wecom] ${message}`),
+      warn: (message) => console.warn(`[opencode-router:wecom] ${message}`),
+      error: (message) => console.error(`[opencode-router:wecom] ${message}`),
+      debug: process.env.OPENCODE_ROUTER_WECOM_DEBUG === '1'
+        ? (message) => console.debug(`[opencode-router:wecom] ${message}`)
+        : undefined,
+    };
+    const client = new WeComWsClient({
+      botId: wecomConfig.botId,
+      secret: wecomConfig.secret,
+      wsUrl: wecomConfig.wsUrl,
+      heartbeatIntervalMs: wecomConfig.heartbeatIntervalMs,
+      requestTimeoutMs: wecomConfig.requestTimeoutMs,
+      logger: wecomLogger,
+    });
+    const adapter = createWecomAdapter({
+      client,
+      rpc: createEmbeddedWecomRpc(),
+      logger: wecomLogger,
+      pollIntervalMs: wecomConfig.pollIntervalMs,
+    });
+    state.adapter = adapter;
+    adapter.start();
+    wecomLogger.info(`adapter started for bot ${wecomConfig.botId.slice(0, 8)}…`);
+  } catch (error) {
+    console.error(`[opencode-router] failed to start WeCom adapter: ${errorOf(error)}`);
+  }
+};
+
 export default {
   id: PLUGIN_ID,
   setup: async (ctx: PluginContext) => {
@@ -996,48 +1096,11 @@ export default {
 
     const controller = runtime.startEventLoop();
     void runtime.flushPendingWakes();
-
-    let wecomAdapter: ReturnType<typeof createWecomAdapter> | null = null;
-    try {
-      const wecomConfig = loadWecomConfig();
-      if (wecomConfig) {
-        const wecomLogger: WecomLogger = {
-          info: (message) => console.log(`[opencode-router:wecom] ${message}`),
-          warn: (message) => console.warn(`[opencode-router:wecom] ${message}`),
-          error: (message) => console.error(`[opencode-router:wecom] ${message}`),
-          debug: process.env.OPENCODE_ROUTER_WECOM_DEBUG === '1'
-            ? (message) => console.debug(`[opencode-router:wecom] ${message}`)
-            : undefined,
-        };
-        const client = new WeComWsClient({
-          botId: wecomConfig.botId,
-          secret: wecomConfig.secret,
-          wsUrl: wecomConfig.wsUrl,
-          heartbeatIntervalMs: wecomConfig.heartbeatIntervalMs,
-          requestTimeoutMs: wecomConfig.requestTimeoutMs,
-          logger: wecomLogger,
-        });
-        const localRpc: RouterRpc = {
-          inboundMessage: async (input) => await runtime.handlers.inboundMessage(input) as InboundResult,
-          drainOutbox: async (input = {}) => await runtime.handlers.drainOutbox(input) as DrainOutboxResult,
-          ackOutbox: async (input) => await runtime.handlers.ackOutbox(input) as AckOutboxResult,
-        };
-        wecomAdapter = createWecomAdapter({
-          client,
-          rpc: localRpc,
-          logger: wecomLogger,
-          pollIntervalMs: wecomConfig.pollIntervalMs,
-        });
-        wecomAdapter.start();
-        wecomLogger.info(`adapter started for bot ${wecomConfig.botId.slice(0, 8)}…`);
-      }
-    } catch (error) {
-      console.error(`[opencode-router] failed to start WeCom adapter: ${errorOf(error)}`);
-    }
+    startEmbeddedWecom(ctx);
 
     return () => {
       controller.abort();
-      wecomAdapter?.stop();
+      // The WeCom adapter is process-wide and must survive location eviction.
     };
   },
 };

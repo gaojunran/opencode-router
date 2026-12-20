@@ -130,6 +130,13 @@ bun test tests
 
 未配置 `botId` / `secret` 时插件正常运行，不启动企微连接。配置后重启/加载 OpenCode 插件即可。
 
+生命周期：
+
+- OpenCode 的插件 `setup` 是按 location（目录）实例运行的，空闲 location 会在默认 60 分钟后被 OpenCode 回收（`location services evicted`），该实例的 cleanup 会执行。
+- 企微适配器因此做成 **OpenCode server 进程级单例**（挂在 `globalThis` 上），不随某个 location 实例的 cleanup 停止；多个 location 加载同一插件时复用同一个 WebSocket 连接，不会重复连接企微。
+- 适配器使用最新活跃插件实例的 `ctx.session` 调用（OpenCode 的 Session 服务是全局的，可按 sessionID 定位任意 location 的 session）；location 被回收后适配器保持在线，收到新群消息时会重新唤醒对应 session/location。
+- 适配器只在 OpenCode server 进程退出时随进程结束；插件重载会复用已有连接，修改企微配置后需要重启 OpenCode server。
+
 适配器职责：
 
 - 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
