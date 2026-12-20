@@ -6,15 +6,21 @@ import { join } from 'node:path';
 import {
   ackOutbox,
   deleteBinding,
+  drainOutboxRows,
   getBindingByChat,
   getBindingByWorkerSession,
   getOutboxByKey,
+  getWakeByKey,
   insertBinding,
   insertOutbox,
+  insertWake,
   listBindingSummaries,
   listOutbox,
+  listPendingWakes,
+  markWakeDelivered,
   openRouterDb,
   readSchemaVersion,
+  updateBindingDirectory,
 } from '../shared/db.ts';
 import { readRouterMetadata, withRouterMetadata, withoutRouterMetadata } from '../shared/metadata.ts';
 import { SCHEMA_VERSION, type BindingRow } from '../shared/types.ts';
@@ -51,6 +57,8 @@ describe('router database', () => {
     insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
     expect(getBindingByChat(db, 'chat:1')?.routerSessionId).toBe('ses_router');
     expect(getBindingByWorkerSession(db, 'ses_worker')?.chatId).toBe('chat:1');
+    updateBindingDirectory(db, 'bind_1', '/tmp/moved');
+    expect(getBindingByChat(db, 'chat:1')?.directory).toBe('/tmp/moved');
 
     const firstOutbox = insertOutbox(db, {
       id: 'out_1',
@@ -85,9 +93,103 @@ describe('router database', () => {
     expect(listOutbox(db, { status: 'pending' })).toEqual([]);
     expect(listOutbox(db, { status: 'delivered' })[0]?.deliveredAt).toBe(3000);
 
+    db.close();
+  });
+
+  test('deleteBinding removes pending outbox and wakes but keeps delivered rows', () => {
+    const db = openRouterDb({ path: tempDb() });
+    insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
+    insertOutbox(db, {
+      id: 'out_pending',
+      bindingId: 'bind_1',
+      routerSessionId: 'ses_router',
+      kind: 'router_reply',
+      payload: '{}',
+      idempotencyKey: 'router_reply:msg_pending',
+      createdAt: 1000,
+    });
+    insertOutbox(db, {
+      id: 'out_delivered',
+      bindingId: 'bind_1',
+      routerSessionId: 'ses_router',
+      kind: 'router_reply',
+      payload: '{}',
+      idempotencyKey: 'router_reply:msg_delivered',
+      createdAt: 1000,
+    });
+    ackOutbox(db, 'out_delivered', 2000);
+    insertWake(db, {
+      id: 'wake_1',
+      bindingId: 'bind_1',
+      routerSessionId: 'ses_router',
+      workerSessionId: 'ses_worker',
+      text: '[worker reply]\nhi',
+      idempotencyKey: 'worker_reply:ses_worker:msg_1',
+      createdAt: 1000,
+    });
+
     deleteBinding(db, 'bind_1');
+
     expect(getBindingByChat(db, 'chat:1')).toBeNull();
-    expect(listBindingSummaries(db)).toEqual([]);
+    expect(listOutbox(db, { status: 'pending' })).toEqual([]);
+    expect(listOutbox(db, { status: 'delivered' }).map((row) => row.id)).toEqual(['out_delivered']);
+    expect(listPendingWakes(db)).toEqual([]);
+    expect(getWakeByKey(db, 'worker_reply:ses_worker:msg_1')).toBeNull();
+    db.close();
+  });
+
+  test('drainOutboxRows with ack returns delivered rows and atomically marks them', () => {
+    const db = openRouterDb({ path: tempDb() });
+    insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
+    for (let i = 0; i < 3; i++) {
+      insertOutbox(db, {
+        id: `out_${i}`,
+        bindingId: 'bind_1',
+        routerSessionId: 'ses_router',
+        kind: 'router_reply',
+        payload: JSON.stringify({ i }),
+        idempotencyKey: `router_reply:msg_${i}`,
+        createdAt: 1000 + i,
+      });
+    }
+
+    const claimed = drainOutboxRows(db, 2, true);
+    expect(claimed).toHaveLength(2);
+    expect(claimed.every((row) => row.status === 'delivered' && typeof row.deliveredAt === 'number')).toBe(true);
+    expect(listOutbox(db, { status: 'pending' }).map((row) => row.id)).toEqual(['out_2']);
+    expect(drainOutboxRows(db, 10, true).map((row) => row.id)).toEqual(['out_2']);
+    expect(listOutbox(db, { status: 'pending' })).toEqual([]);
+    db.close();
+  });
+
+  test('wake records are idempotent and can be marked delivered', () => {
+    const db = openRouterDb({ path: tempDb() });
+    insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
+    const first = insertWake(db, {
+      id: 'wake_1',
+      bindingId: 'bind_1',
+      routerSessionId: 'ses_router',
+      workerSessionId: 'ses_worker',
+      text: '[worker reply]\nhi',
+      idempotencyKey: 'worker_reply:ses_worker:msg_1',
+      createdAt: 1000,
+    });
+    const duplicate = insertWake(db, {
+      id: 'wake_2',
+      bindingId: 'bind_1',
+      routerSessionId: 'ses_router',
+      workerSessionId: 'ses_worker',
+      text: '[worker reply]\nhi',
+      idempotencyKey: 'worker_reply:ses_worker:msg_1',
+      createdAt: 1001,
+    });
+    expect(first.inserted).toBe(true);
+    expect(duplicate.inserted).toBe(false);
+    expect(duplicate.row.id).toBe('wake_1');
+    expect(listPendingWakes(db)).toHaveLength(1);
+    expect(markWakeDelivered(db, 'wake_1', 3000)).toBe(true);
+    expect(listPendingWakes(db)).toEqual([]);
+    expect(getWakeByKey(db, 'worker_reply:ses_worker:msg_1')?.deliveredAt).toBe(3000);
     db.close();
   });
 });
@@ -109,8 +211,38 @@ describe('schema migration', () => {
     expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
     expect(listBindingSummaries(db)).toEqual([]);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>;
-    expect(tables.map((table) => table.name)).toEqual(['bindings', 'outbox', 'schema_version']);
+    expect(tables.map((table) => table.name)).toEqual(['bindings', 'outbox', 'schema_version', 'wakes']);
     db.close();
+  });
+
+  test('migrates unversioned legacy tables without crashing', () => {
+    const path = tempDb();
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE bindings (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL UNIQUE);
+      CREATE TABLE outbox (id TEXT PRIMARY KEY);
+    `);
+    legacy.close();
+
+    const db = openRouterDb({ path });
+    expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
+    expect(listBindingSummaries(db)).toEqual([]);
+    expect(() => db.prepare('SELECT worker_session_id FROM bindings').all()).not.toThrow();
+    db.close();
+  });
+
+  test('refuses to open a database from a newer schema version without dropping data', () => {
+    const path = tempDb();
+    const db = openRouterDb({ path });
+    insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
+    db.exec('UPDATE schema_version SET version = 3 WHERE id = 1');
+    db.close();
+
+    expect(() => openRouterDb({ path })).toThrow(/newer than supported/);
+    const check = new DatabaseSync(path, { readOnly: true });
+    expect((check.prepare('SELECT version FROM schema_version WHERE id = 1').get() as { version: number }).version).toBe(3);
+    expect((check.prepare('SELECT COUNT(*) AS count FROM bindings').get() as { count: number }).count).toBe(1);
+    check.close();
   });
 });
 

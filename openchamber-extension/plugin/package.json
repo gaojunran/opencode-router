@@ -1,6 +1,6 @@
 {
-  "name": "opencode-router-plugin",
-  "version": "0.1.0",
+  "name": "opencode-router",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {

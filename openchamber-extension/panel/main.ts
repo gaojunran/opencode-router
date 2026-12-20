@@ -53,11 +53,28 @@ let banner: BannerHandle | null = null;
 let list: ListHandle | null = null;
 let empty: ReturnType<typeof mountEmpty> | null = null;
 let bindings: BindingSummary[] = [];
-let loading = false;
 let requestToken = 0;
 let started = false;
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+const isBindingsPayload = (value: unknown): value is BindingsPayload => {
+  if (!value || typeof value !== 'object') return false;
+  const payload = value as Partial<BindingsPayload>;
+  return typeof payload.ready === 'boolean'
+    && typeof payload.schema === 'object' && payload.schema !== null
+    && typeof payload.schema.compatible === 'boolean'
+    && Array.isArray(payload.bindings);
+};
+
+const formatLastActive = (timestamp: number | null): string | null => {
+  if (!timestamp) return null;
+  try {
+    return new Date(timestamp).toLocaleString();
+  } catch {
+    return null;
+  }
+};
 
 const clearContent = (): void => {
   list?.dispose();
@@ -104,44 +121,46 @@ const renderBindings = (): void => {
     items: bindings.map((binding) => ({
       id: binding.id,
       title: binding.chatTitle || binding.chatId,
-      subtitle: `${binding.channel} · worker ${binding.workerSessionId.slice(0, 12)}…`,
-      meta: binding.pendingOutboxCount > 0 ? `${binding.pendingOutboxCount} pending` : undefined,
+      subtitle: `${binding.channel} · ${binding.directory || 'unknown directory'} · router ${binding.routerSessionId.slice(0, 12)}… · worker ${binding.workerSessionId.slice(0, 12)}…`,
+      meta: [
+        binding.pendingOutboxCount > 0 ? `${binding.pendingOutboxCount} pending` : null,
+        formatLastActive(binding.lastActiveAt),
+      ].filter(Boolean).join(' · ') || undefined,
     })),
     onSelect: (id) => void openRouterSession(id),
   });
 };
 
+const showUnavailable = (tone: 'warning' | 'error', titleText: string, body: string): void => {
+  clearBanner();
+  setBanner(tone, titleText, body);
+  clearContent();
+  bindings = [];
+};
+
 const load = async (): Promise<void> => {
-  if (loading) return;
-  loading = true;
-  refresh.update({ loading: true });
   const token = ++requestToken;
+  refresh.update({ loading: true });
   try {
     const result = await host.serviceRequest({ method: 'GET', path: '/bindings' });
     if (token !== requestToken) return;
-    let payload: BindingsPayload | null = null;
+    let parsed: unknown = null;
     try {
-      payload = JSON.parse(result.body) as BindingsPayload;
+      parsed = JSON.parse(result.body);
     } catch {
-      payload = null;
+      parsed = null;
     }
-    if (result.status !== 200 || !payload) {
-      clearBanner();
-      setBanner('error', 'Router service unavailable', `Service answered HTTP ${result.status}.`);
+    if (result.status !== 200 || !isBindingsPayload(parsed)) {
+      showUnavailable('error', 'Router service unavailable', `Service answered HTTP ${result.status}.`);
       return;
     }
+    const payload = parsed;
     if (!payload.schema.compatible) {
-      clearBanner();
-      setBanner('error', 'Router database schema mismatch', `Database schema ${payload.schema.dbVersion ?? 'unknown'} does not match plugin schema ${payload.schema.supportedVersion}.`);
-      clearContent();
-      bindings = [];
+      showUnavailable('error', 'Router database schema mismatch', `Database schema ${payload.schema.dbVersion ?? 'unknown'} does not match plugin schema ${payload.schema.supportedVersion}.`);
       return;
     }
     if (!payload.ready && payload.reason !== 'database-missing') {
-      clearBanner();
-      setBanner('warning', 'Router database unavailable', payload.reason || 'The router plugin has not created its database yet.');
-      clearContent();
-      bindings = [];
+      showUnavailable('warning', 'Router database unavailable', payload.reason || 'The router plugin has not created its database yet.');
       return;
     }
     clearBanner();
@@ -149,13 +168,9 @@ const load = async (): Promise<void> => {
     renderBindings();
   } catch (error) {
     if (token !== requestToken) return;
-    clearBanner();
-    setBanner('error', 'Router service unavailable', errorText(error));
+    showUnavailable('error', 'Router service unavailable', errorText(error));
   } finally {
-    if (token === requestToken) {
-      loading = false;
-      refresh.update({ loading: false });
-    }
+    if (token === requestToken) refresh.update({ loading: false });
   }
 };
 

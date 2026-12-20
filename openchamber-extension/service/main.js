@@ -1,12 +1,14 @@
 // openchamber-extension/service/main.ts
 import { timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync as existsSync2, realpathSync } from "node:fs";
 import http from "node:http";
+import { resolve as resolve2 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // shared/db.ts
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
@@ -15,6 +17,7 @@ var SCHEMA_VERSION = 2;
 // shared/db.ts
 var SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_version (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
   version INTEGER NOT NULL
 );
 
@@ -43,10 +46,74 @@ CREATE TABLE IF NOT EXISTS outbox (
   delivered_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS wakes (
+  id TEXT PRIMARY KEY,
+  binding_id TEXT,
+  router_session_id TEXT NOT NULL,
+  worker_session_id TEXT,
+  text TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  delivered_at INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
 CREATE INDEX IF NOT EXISTS outbox_binding_id ON outbox(binding_id);
+CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
+CREATE INDEX IF NOT EXISTS wakes_binding_id ON wakes(binding_id);
 `;
-var resolveRouterDbPath = () => process.env.OPENCODE_ROUTER_DB || join(homedir(), ".local/share/opencode-router/router.db");
+var routerDataDir = () => join(homedir(), ".local/share/opencode-router");
+var routerConfigPath = () => join(routerDataDir(), "config.json");
+var defaultRouterDbPath = () => join(routerDataDir(), "router.db");
+var resolveRouterDbPath = () => {
+  const envPath = process.env.OPENCODE_ROUTER_DB;
+  if (envPath)
+    return resolve(envPath);
+  try {
+    const parsed = JSON.parse(readFileSync(routerConfigPath(), "utf8"));
+    if (typeof parsed.dbPath === "string" && parsed.dbPath.trim())
+      return resolve(parsed.dbPath);
+  } catch {}
+  return defaultRouterDbPath();
+};
+var tableNames = (db) => {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+  return new Set(rows.map((row) => String(row.name)));
+};
+var migrate = (db) => {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const tables = tableNames(db);
+    const hasVersionTable = tables.has("schema_version");
+    let version = null;
+    if (hasVersionTable) {
+      const row = db.prepare("SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1").get();
+      if (typeof row?.version === "number")
+        version = row.version;
+    }
+    if (version !== null && version > SCHEMA_VERSION) {
+      throw new Error(`router database schema version ${version} is newer than supported version ${SCHEMA_VERSION}`);
+    }
+    const hasLegacyTables = ["bindings", "outbox", "tasks"].some((name) => tables.has(name));
+    if (version === SCHEMA_VERSION) {
+      db.exec(SCHEMA_SQL);
+    } else if (version !== null || hasLegacyTables || hasVersionTable) {
+      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
+      db.exec(SCHEMA_SQL);
+      db.prepare("INSERT INTO schema_version (id, version) VALUES (1, ?)").run(SCHEMA_VERSION);
+    } else {
+      db.exec(SCHEMA_SQL);
+      db.prepare("INSERT INTO schema_version (id, version) VALUES (1, ?)").run(SCHEMA_VERSION);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {}
+    throw error;
+  }
+};
 var openRouterDb = (options = {}) => {
   const path = options.path ?? resolveRouterDbPath();
   if (!options.readOnly)
@@ -56,27 +123,13 @@ var openRouterDb = (options = {}) => {
   if (!options.readOnly) {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
-    const previous = (() => {
-      try {
-        return db.prepare("SELECT version FROM schema_version LIMIT 1").get();
-      } catch {
-        return;
-      }
-    })();
-    if (previous?.version !== undefined && previous.version !== SCHEMA_VERSION) {
-      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
-    }
-    db.exec(SCHEMA_SQL);
-    const row = db.prepare("SELECT version FROM schema_version LIMIT 1").get();
-    if (!row) {
-      db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(SCHEMA_VERSION);
-    }
+    migrate(db);
   }
   return db;
 };
 var readSchemaVersion = (db) => {
   try {
-    const row = db.prepare("SELECT version FROM schema_version LIMIT 1").get();
+    const row = db.prepare("SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1").get();
     return typeof row?.version === "number" ? row.version : null;
   } catch {
     return null;
@@ -124,51 +177,52 @@ var schemaInfo = (db) => {
   return {
     dbVersion,
     supportedVersion: SCHEMA_VERSION,
-    compatible: dbVersion === null || dbVersion === SCHEMA_VERSION
+    compatible: db !== null && dbVersion === SCHEMA_VERSION
   };
 };
-var withReadDb = (run) => {
+var buildBindingsPayload = () => {
+  const observedAt = new Date().toISOString();
   const path = resolveRouterDbPath();
-  if (!existsSync(path))
-    return run(null, "database-missing");
+  if (!existsSync2(path)) {
+    return {
+      observedAt,
+      ready: false,
+      reason: "database-missing",
+      schema: schemaInfo(null),
+      bindings: []
+    };
+  }
   let db = null;
   try {
     db = openRouterDb({ readOnly: true, path });
-    return run(db);
+    const schema = schemaInfo(db);
+    if (!schema.compatible) {
+      return {
+        observedAt,
+        ready: false,
+        reason: schema.dbVersion === null ? "schema-unversioned" : `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
+        schema,
+        bindings: []
+      };
+    }
+    return {
+      observedAt,
+      ready: true,
+      schema,
+      bindings: listBindingSummaries(db)
+    };
   } catch (error) {
-    return run(null, `database-open-failed: ${reasonOf(error)}`);
+    return {
+      observedAt,
+      ready: false,
+      reason: `database-query-failed: ${reasonOf(error)}`,
+      schema: schemaInfo(db),
+      bindings: []
+    };
   } finally {
     db?.close();
   }
 };
-var buildBindingsPayload = () => withReadDb((db, reason) => {
-  const observedAt = new Date().toISOString();
-  const schema = schemaInfo(db);
-  if (!db) {
-    return {
-      observedAt,
-      ready: false,
-      reason: reason ?? "database-unavailable",
-      schema,
-      bindings: []
-    };
-  }
-  if (!schema.compatible) {
-    return {
-      observedAt,
-      ready: false,
-      reason: `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
-      schema,
-      bindings: []
-    };
-  }
-  return {
-    observedAt,
-    ready: true,
-    schema,
-    bindings: listBindingSummaries(db)
-  };
-});
 var createRouterService = (token) => {
   if (!token)
     throw new Error("service token is required");
@@ -229,8 +283,16 @@ var main = () => {
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 };
-var isEntry = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
-if (isEntry) {
+var isEntry = () => {
+  if (!process.argv[1])
+    return false;
+  try {
+    return realpathSync(resolve2(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+if (isEntry()) {
   try {
     main();
   } catch (error) {

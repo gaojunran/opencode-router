@@ -38,6 +38,18 @@ export type OutboxRow = {
   deliveredAt: number | null;
 };
 
+export type WakeRow = {
+  id: string;
+  bindingId: string | null;
+  routerSessionId: string;
+  workerSessionId: string | null;
+  text: string;
+  idempotencyKey: string;
+  status: OutboxStatus;
+  createdAt: number;
+  deliveredAt: number | null;
+};
+
 export type BindingsPayload = {
   observedAt: string;
   ready: boolean;

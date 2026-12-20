@@ -1,6 +1,6 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   SCHEMA_VERSION,
@@ -8,10 +8,12 @@ import {
   type BindingSummary,
   type OutboxRow,
   type OutboxStatus,
+  type WakeRow,
 } from './types.ts';
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_version (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
   version INTEGER NOT NULL
 );
 
@@ -40,12 +42,92 @@ CREATE TABLE IF NOT EXISTS outbox (
   delivered_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS wakes (
+  id TEXT PRIMARY KEY,
+  binding_id TEXT,
+  router_session_id TEXT NOT NULL,
+  worker_session_id TEXT,
+  text TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  delivered_at INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
 CREATE INDEX IF NOT EXISTS outbox_binding_id ON outbox(binding_id);
+CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
+CREATE INDEX IF NOT EXISTS wakes_binding_id ON wakes(binding_id);
 `;
 
-export const resolveRouterDbPath = (): string =>
-  process.env.OPENCODE_ROUTER_DB || join(homedir(), '.local/share/opencode-router/router.db');
+const routerDataDir = (): string => join(homedir(), '.local/share/opencode-router');
+const routerConfigPath = (): string => join(routerDataDir(), 'config.json');
+const defaultRouterDbPath = (): string => join(routerDataDir(), 'router.db');
+
+export const resolveRouterDbPath = (): string => {
+  const envPath = process.env.OPENCODE_ROUTER_DB;
+  if (envPath) return resolve(envPath);
+  try {
+    const parsed = JSON.parse(readFileSync(routerConfigPath(), 'utf8')) as { dbPath?: unknown };
+    if (typeof parsed.dbPath === 'string' && parsed.dbPath.trim()) return resolve(parsed.dbPath);
+  } catch {
+    // No shared config yet; fall through to the default path.
+  }
+  return defaultRouterDbPath();
+};
+
+export const persistRouterDbPath = (dbPath: string): void => {
+  const absolute = resolve(dbPath);
+  try {
+    mkdirSync(routerDataDir(), { recursive: true });
+    writeFileSync(routerConfigPath(), `${JSON.stringify({ dbPath: absolute }, null, 2)}\n`);
+  } catch (error) {
+    console.error(`[opencode-router] failed to persist database path config: ${error instanceof Error ? error.message : String(error)}`);
+  }
+};
+
+const tableNames = (db: DatabaseSync): Set<string> => {
+  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name?: unknown }>;
+  return new Set(rows.map((row) => String(row.name)));
+};
+
+const migrate = (db: DatabaseSync): void => {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const tables = tableNames(db);
+    const hasVersionTable = tables.has('schema_version');
+    let version: number | null = null;
+    if (hasVersionTable) {
+      const row = db.prepare('SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1').get() as { version?: unknown } | undefined;
+      if (typeof row?.version === 'number') version = row.version;
+    }
+
+    if (version !== null && version > SCHEMA_VERSION) {
+      throw new Error(`router database schema version ${version} is newer than supported version ${SCHEMA_VERSION}`);
+    }
+
+    const hasLegacyTables = ['bindings', 'outbox', 'tasks'].some((name) => tables.has(name));
+    if (version === SCHEMA_VERSION) {
+      db.exec(SCHEMA_SQL);
+    } else if (version !== null || hasLegacyTables || hasVersionTable) {
+      // v1 router-first databases and unversioned legacy tables are intentionally discarded.
+      db.exec('DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;');
+      db.exec(SCHEMA_SQL);
+      db.prepare('INSERT INTO schema_version (id, version) VALUES (1, ?)').run(SCHEMA_VERSION);
+    } else {
+      db.exec(SCHEMA_SQL);
+      db.prepare('INSERT INTO schema_version (id, version) VALUES (1, ?)').run(SCHEMA_VERSION);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Keep the original migration error.
+    }
+    throw error;
+  }
+};
 
 export const openRouterDb = (options: { readOnly?: boolean; path?: string } = {}): DatabaseSync => {
   const path = options.path ?? resolveRouterDbPath();
@@ -55,29 +137,14 @@ export const openRouterDb = (options: { readOnly?: boolean; path?: string } = {}
   if (!options.readOnly) {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA foreign_keys = ON');
-    const previous = (() => {
-      try {
-        return db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
-      } catch {
-        return undefined;
-      }
-    })();
-    if (previous?.version !== undefined && previous.version !== SCHEMA_VERSION) {
-      // The v1 router-first tables (tasks, old bindings) are intentionally discarded.
-      db.exec('DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;');
-    }
-    db.exec(SCHEMA_SQL);
-    const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
-    if (!row) {
-      db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(SCHEMA_VERSION);
-    }
+    migrate(db);
   }
   return db;
 };
 
 export const readSchemaVersion = (db: DatabaseSync): number | null => {
   try {
-    const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
+    const row = db.prepare('SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1').get() as { version?: unknown } | undefined;
     return typeof row?.version === 'number' ? row.version : null;
   } catch {
     return null;
@@ -155,11 +222,28 @@ export const insertBinding = (db: DatabaseSync, binding: BindingRow): void => {
 };
 
 export const deleteBinding = (db: DatabaseSync, id: string): void => {
-  db.prepare('DELETE FROM bindings WHERE id = ?').run(id);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare("DELETE FROM outbox WHERE binding_id = ? AND status = 'pending'").run(id);
+    db.prepare('DELETE FROM wakes WHERE binding_id = ?').run(id);
+    db.prepare('DELETE FROM bindings WHERE id = ?').run(id);
+    db.exec('COMMIT');
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Keep the original delete error.
+    }
+    throw error;
+  }
 };
 
 export const updateBindingLastActive = (db: DatabaseSync, id: string, at: number): void => {
   db.prepare('UPDATE bindings SET last_active_at = ?, updated_at = ? WHERE id = ?').run(at, at, id);
+};
+
+export const updateBindingDirectory = (db: DatabaseSync, id: string, directory: string): void => {
+  db.prepare('UPDATE bindings SET directory = ?, updated_at = ? WHERE id = ?').run(directory, Date.now(), id);
 };
 
 export const listBindingSummaries = (db: DatabaseSync): BindingSummary[] => {
@@ -226,3 +310,82 @@ export const listOutbox = (db: DatabaseSync, filter: { status?: OutboxStatus } =
     : db.prepare('SELECT * FROM outbox ORDER BY created_at ASC').all() as unknown as OutboxDbRow[];
   return rows.map(toOutbox);
 };
+
+export const drainOutboxRows = (db: DatabaseSync, limit: number, ack: boolean): OutboxRow[] => {
+  if (!ack) return listOutbox(db, { status: 'pending' }).slice(0, limit);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const rows = listOutbox(db, { status: 'pending' }).slice(0, limit);
+    const now = Date.now();
+    for (const row of rows) ackOutbox(db, row.id, now);
+    db.exec('COMMIT');
+    return rows.map((row) => ({ ...row, status: 'delivered' as const, deliveredAt: now }));
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Keep the original drain error.
+    }
+    throw error;
+  }
+};
+
+type WakeDbRow = {
+  id: string;
+  binding_id: string | null;
+  router_session_id: string;
+  worker_session_id: string | null;
+  text: string;
+  idempotency_key: string;
+  status: string;
+  created_at: number;
+  delivered_at: number | null;
+};
+
+const toWake = (row: WakeDbRow): WakeRow => ({
+  id: row.id,
+  bindingId: row.binding_id,
+  routerSessionId: row.router_session_id,
+  workerSessionId: row.worker_session_id,
+  text: row.text,
+  idempotencyKey: row.idempotency_key,
+  status: row.status as OutboxStatus,
+  createdAt: row.created_at,
+  deliveredAt: row.delivered_at,
+});
+
+export const getWakeByKey = (db: DatabaseSync, idempotencyKey: string): WakeRow | null => {
+  const row = db.prepare('SELECT * FROM wakes WHERE idempotency_key = ?').get(idempotencyKey) as unknown as WakeDbRow | undefined;
+  return row ? toWake(row) : null;
+};
+
+export const insertWake = (
+  db: DatabaseSync,
+  row: Omit<WakeRow, 'status' | 'deliveredAt'>,
+): { row: WakeRow; inserted: boolean } => {
+  const result = db.prepare(`
+    INSERT OR IGNORE INTO wakes (id, binding_id, router_session_id, worker_session_id, text, idempotency_key, status, created_at, delivered_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, NULL)
+  `).run(row.id, row.bindingId, row.routerSessionId, row.workerSessionId, row.text, row.idempotencyKey, row.createdAt);
+  const stored = getWakeByKey(db, row.idempotencyKey);
+  if (!stored) throw new Error('wake insert failed');
+  return { row: stored, inserted: Number(result.changes) > 0 };
+};
+
+export const markWakeDelivered = (db: DatabaseSync, id: string, deliveredAt: number): boolean => {
+  const result = db.prepare("UPDATE wakes SET status = 'delivered', delivered_at = ? WHERE id = ? AND status = 'pending'").run(deliveredAt, id);
+  return Number(result.changes) > 0;
+};
+
+export const listPendingWakes = (db: DatabaseSync, limit = 100): WakeRow[] => {
+  const rows = db.prepare("SELECT * FROM wakes WHERE status = 'pending' ORDER BY created_at ASC LIMIT ?").all(limit) as unknown as WakeDbRow[];
+  return rows.map(toWake);
+};
+
+export const deletePendingWakesForRouter = (db: DatabaseSync, routerSessionId: string): void => {
+  db.prepare("DELETE FROM wakes WHERE router_session_id = ? AND status = 'pending'").run(routerSessionId);
+};
+
+export const getDefaultRouterDbPath = defaultRouterDbPath;
+export const getRouterConfigPath = routerConfigPath;
+export const hasRouterConfig = (): boolean => existsSync(routerConfigPath());

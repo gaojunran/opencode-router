@@ -1,18 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   ackOutbox,
   deleteBinding,
+  drainOutboxRows,
   getBindingByChat,
   getBindingById,
   getBindingBySession,
   getBindingByWorkerSession,
   insertBinding,
   insertOutbox,
+  insertWake,
   listBindingSummaries,
   listOutbox,
+  listPendingWakes,
+  markWakeDelivered,
   openRouterDb,
+  persistRouterDbPath,
   resolveRouterDbPath,
+  updateBindingDirectory,
   updateBindingLastActive,
 } from '../../shared/db.ts';
 import { readRouterMetadata } from '../../shared/metadata.ts';
@@ -36,14 +43,14 @@ const ROUTER_PERMISSIONS = [
 
 const ROUTER_SYSTEM_PROMPT = `You are the OpenCode Router: the IM-facing layer for one attached worker session.
 
-You receive group-chat messages as user messages, and worker outputs as synthetic messages beginning with [worker reply] or [worker failed].
+You receive group-chat messages as user messages, and worker outputs as synthetic messages beginning with [worker reply], [worker failed], or [worker interrupted].
 The worker is a normal coding session: it does not know about IM or any router-specific tool, and it only receives ordinary messages from you.
 
 Your responsibilities:
 - Decide what should happen with each group message. You may answer directly, ignore background chatter, or forward work to the attached worker with router_forward_to_worker.
 - When forwarding, write a clear, self-contained message for the worker. Do not mention IM internals or ask it to call router tools.
 - When a [worker reply] arrives, decide how to present it to the group: summarize or format it to a suitable length and tone. Your final assistant text is what gets sent back to the group.
-- When a [worker failed] arrives, explain the failure concisely or stay silent if appropriate.
+- When a [worker failed] or [worker interrupted] arrives, explain the failure concisely or stay silent if appropriate.
 - Do not implement coding tasks yourself. You only coordinate and communicate.
 
 If nothing should be sent to the group, produce no final text.`;
@@ -53,15 +60,20 @@ const globalState = globalThis as typeof globalThis & { [DB_SYMBOL]?: DatabaseSy
 
 const getDb = (): DatabaseSync => {
   if (!globalState[DB_SYMBOL]) {
-    globalState[DB_SYMBOL] = openRouterDb();
+    const path = resolveRouterDbPath();
+    persistRouterDbPath(path);
+    globalState[DB_SYMBOL] = openRouterDb({ path });
   }
   return globalState[DB_SYMBOL];
 };
+
+type ModelRef = { providerID: string; id: string; variant?: string };
 
 type SessionInfo = {
   id: string;
   title?: string;
   agent?: string;
+  model?: ModelRef;
   metadata?: Record<string, unknown>;
   permissions?: unknown[];
   parentID?: string;
@@ -97,19 +109,19 @@ type CommandDefinition = {
   execute: (input: CommandInvocation) => Promise<void> | void;
 };
 
-type PluginContext = {
+type SessionHookEvent = { sessionID: string; tools: Record<string, unknown> };
+
+export type PluginContext = {
   location?: { directory?: string };
   session: {
     get: (input: { sessionID: string }) => Promise<SessionInfo>;
     create: (input: Record<string, unknown>) => Promise<SessionInfo>;
     update: (input: Record<string, unknown>) => Promise<unknown>;
     remove?: (input: { sessionID: string }) => Promise<void>;
-    prompt: (input: { sessionID: string; text: string }) => Promise<unknown>;
-    synthetic: (input: { sessionID: string; text: string }) => Promise<unknown>;
-    hook: (
-      name: 'context',
-      callback: (event: { sessionID: string; tools: Record<string, unknown> }) => Promise<void> | void,
-    ) => Promise<unknown>;
+    prompt: (input: { sessionID: string; text: string; id?: string }) => Promise<unknown>;
+    synthetic: (input: { sessionID: string; text: string; id?: string; description?: string }) => Promise<unknown>;
+    context?: (input: { sessionID: string }) => Promise<readonly unknown[]>;
+    hook: (name: 'context', callback: (event: SessionHookEvent) => Promise<void> | void) => Promise<unknown>;
   };
   agent: {
     transform: (fn: (editor: {
@@ -134,20 +146,35 @@ type PluginContext = {
   };
 };
 
+type ContextMessage = {
+  id?: string;
+  type?: string;
+  content?: unknown;
+  time?: { completed?: number };
+  error?: unknown;
+};
+
+type ExecutionState = {
+  bindingId: string | null;
+  order: string[];
+  texts: Map<string, Map<number, string>>;
+};
+
 const errorOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 const errorText = (error: unknown): string => {
-  if (typeof error === 'string') return error;
+  if (typeof error === 'string' && error.trim()) return error;
   if (error && typeof error === 'object') {
     const record = error as Record<string, unknown>;
-    if (typeof record.message === 'string') return record.message;
+    if (typeof record.message === 'string' && record.message.trim()) return record.message;
     try {
-      return JSON.stringify(error);
+      const serialized = JSON.stringify(error);
+      if (serialized && serialized !== '{}') return serialized;
     } catch {
       return String(error);
     }
   }
-  return String(error);
+  return 'unknown error';
 };
 
 const jsonObject = (properties: Record<string, unknown>, required: string[] = []): Record<string, unknown> => ({
@@ -161,12 +188,26 @@ const result = (value: unknown): { content: string } => ({
   content: typeof value === 'string' ? value : JSON.stringify(value, null, 2),
 });
 
+const deterministicMessageId = (prefix: string, key: string): string => {
+  const hash = createHash('sha256').update(key).digest('hex').slice(0, 24);
+  return `msg_${prefix}_${hash}`;
+};
+
 const RPC_DEFINITION = {
   id: RPC_ID,
   methods: {
     health: {
       input: jsonObject({}),
-      output: jsonObject({ ok: { type: 'boolean' }, version: { type: 'string' }, dbPath: { type: 'string' }, schemaVersion: { type: 'number' } }, ['ok']),
+      output: jsonObject(
+        {
+          ok: { type: 'boolean' },
+          version: { type: 'string' },
+          dbPath: { type: 'string' },
+          schemaVersion: { type: 'number' },
+          directory: { type: ['string', 'null'] },
+        },
+        ['ok'],
+      ),
     },
     unbind: {
       input: jsonObject({ chatId: { type: 'string' }, bindingId: { type: 'string' } }),
@@ -189,7 +230,10 @@ const RPC_DEFINITION = {
       output: jsonObject({ ok: { type: 'boolean' }, outbox: { type: 'array' } }, ['ok']),
     },
     inboundMessage: {
-      input: jsonObject({ chatId: { type: 'string' }, text: { type: 'string' } }, ['chatId', 'text']),
+      input: jsonObject(
+        { chatId: { type: 'string' }, text: { type: 'string' }, messageId: { type: 'string' } },
+        ['chatId', 'text'],
+      ),
       output: jsonObject(
         {
           ok: { type: 'boolean' },
@@ -209,25 +253,31 @@ const RPC_DEFINITION = {
   events: {},
 };
 
-const createRuntime = (ctx: PluginContext) => {
+export const createRouterRuntime = (ctx: PluginContext) => {
   const db = getDb();
   const roleCache = new Map<string, boolean>();
+  const executions = new Map<string, ExecutionState>();
+  const pendingWorkerInputs = new Map<string, number>();
 
-  const ownsDirectory = (directory: string | null): boolean => {
-    const current = ctx.location?.directory;
-    if (!directory || !current) return true;
-    return directory === current;
+  const clearSessionState = (sessionID: string): void => {
+    executions.delete(sessionID);
+    pendingWorkerInputs.delete(sessionID);
   };
 
   const isRouterSession = async (sessionID: string): Promise<boolean> => {
-    if (roleCache.has(sessionID)) return roleCache.get(sessionID) === true;
+    const cached = roleCache.get(sessionID);
+    if (cached !== undefined) return cached;
+    if (getBindingBySession(db, sessionID)) {
+      roleCache.set(sessionID, true);
+      return true;
+    }
     try {
       const session = await ctx.session.get({ sessionID });
       const isRouter = readRouterMetadata(session.metadata) !== null;
       roleCache.set(sessionID, isRouter);
       return isRouter;
     } catch {
-      return false;
+      return getBindingBySession(db, sessionID) !== null;
     }
   };
 
@@ -238,29 +288,91 @@ const createRuntime = (ctx: PluginContext) => {
     return binding;
   };
 
-  const wakeRouter = async (routerSessionId: string, text: string): Promise<boolean> => {
+  const currentBindingForSession = (sessionID: string): BindingRow | null =>
+    getBindingBySession(db, sessionID) ?? getBindingByWorkerSession(db, sessionID);
+
+  const wakeRouter = async (binding: BindingRow, text: string, idempotencyKey: string): Promise<boolean> => {
+    const existing = insertWake(db, {
+      id: deterministicMessageId('wake', idempotencyKey),
+      bindingId: binding.id,
+      routerSessionId: binding.routerSessionId,
+      workerSessionId: binding.workerSessionId,
+      text,
+      idempotencyKey,
+      createdAt: Date.now(),
+    }).row;
+    if (existing.status === 'delivered') return true;
     try {
-      await ctx.session.synthetic({ sessionID: routerSessionId, text });
+      await ctx.session.synthetic({
+        sessionID: existing.routerSessionId,
+        text: existing.text,
+        id: deterministicMessageId('router_wake', existing.idempotencyKey),
+      });
+      markWakeDelivered(db, existing.id, Date.now());
       return true;
     } catch (error) {
-      console.error(`[opencode-router] failed to wake router ${routerSessionId}: ${errorOf(error)}`);
+      console.error(`[opencode-router] failed to wake router ${existing.routerSessionId}: ${errorOf(error)}`);
       return false;
     }
   };
 
-  const removeRouterSession = async (routerSessionId: string): Promise<void> => {
-    if (!ctx.session.remove) return;
+  const flushPendingWakes = async (): Promise<void> => {
+    for (const wake of listPendingWakes(db, 100)) {
+      try {
+        await ctx.session.synthetic({
+          sessionID: wake.routerSessionId,
+          text: wake.text,
+          id: deterministicMessageId('router_wake', wake.idempotencyKey),
+        });
+        markWakeDelivered(db, wake.id, Date.now());
+      } catch (error) {
+        console.error(`[opencode-router] failed to flush wake ${wake.id}: ${errorOf(error)}`);
+      }
+    }
+  };
+
+  const removeRouterSession = async (routerSessionId: string): Promise<boolean> => {
+    if (!ctx.session.remove) return true;
     try {
       await ctx.session.remove({ sessionID: routerSessionId });
+      return true;
     } catch (error) {
-      console.error(`[opencode-router] failed to remove router session ${routerSessionId}: ${errorOf(error)}`);
+      const message = errorOf(error);
+      if (/not found/i.test(message)) return true;
+      console.error(`[opencode-router] failed to remove router session ${routerSessionId}: ${message}`);
+      return false;
     }
   };
 
   const detachBinding = async (binding: BindingRow): Promise<void> => {
+    clearSessionState(binding.routerSessionId);
+    clearSessionState(binding.workerSessionId);
+    const removed = await removeRouterSession(binding.routerSessionId);
+    if (!removed) throw new Error(`router_session_remove_failed: ${binding.routerSessionId}`);
     deleteBinding(db, binding.id);
     roleCache.delete(binding.routerSessionId);
-    await removeRouterSession(binding.routerSessionId);
+  };
+
+  const cleanupDeletedSession = async (sessionID: string): Promise<void> => {
+    const routerBinding = getBindingBySession(db, sessionID);
+    if (routerBinding) {
+      clearSessionState(routerBinding.routerSessionId);
+      clearSessionState(routerBinding.workerSessionId);
+      deleteBinding(db, routerBinding.id);
+      roleCache.delete(routerBinding.routerSessionId);
+      return;
+    }
+    const workerBinding = getBindingByWorkerSession(db, sessionID);
+    if (workerBinding) {
+      clearSessionState(workerBinding.workerSessionId);
+      clearSessionState(workerBinding.routerSessionId);
+      deleteBinding(db, workerBinding.id);
+      roleCache.delete(workerBinding.routerSessionId);
+      void removeRouterSession(workerBinding.routerSessionId);
+      return;
+    }
+    clearSessionState(sessionID);
+    roleCache.delete(sessionID);
   };
 
   const attachWorkerToChat = async (workerSessionID: string, rawChat: string): Promise<BindingRow> => {
@@ -283,7 +395,8 @@ const createRuntime = (ctx: PluginContext) => {
 
     const bindingId = `bind_${randomUUID()}`;
     const now = Date.now();
-    const directory = worker.location?.directory ?? worker.directory ?? ctx.location?.directory ?? null;
+    const rawDirectory = worker.location?.directory ?? worker.directory ?? ctx.location?.directory ?? null;
+    const directory = rawDirectory ? resolve(rawDirectory) : null;
     const routerMeta: AgentRouterMetadata = { version: 1, role: 'router', bindingId, chatId };
 
     let router: SessionInfo;
@@ -292,18 +405,17 @@ const createRuntime = (ctx: PluginContext) => {
         title: `Router · ${chatId}`,
         agent: ROUTER_AGENT_ID,
         metadata: { agentRouter: routerMeta },
+        permissions: ROUTER_PERMISSIONS,
+        ...(worker.model ? { model: worker.model } : {}),
       });
     } catch (error) {
       throw new Error(`router_session_create_failed: ${errorOf(error)}`);
     }
 
     try {
-      await ctx.session.update({
-        sessionID: router.id,
-        archived: true,
-        permissions: ROUTER_PERMISSIONS,
-      });
+      await ctx.session.update({ sessionID: router.id, archived: true });
     } catch (error) {
+      roleCache.delete(router.id);
       await removeRouterSession(router.id);
       throw new Error(`router_session_update_failed: ${errorOf(error)}`);
     }
@@ -324,10 +436,12 @@ const createRuntime = (ctx: PluginContext) => {
     try {
       insertBinding(db, binding);
     } catch (error) {
+      roleCache.delete(router.id);
       await removeRouterSession(router.id);
       throw new Error(`binding_insert_failed: ${errorOf(error)}`);
     }
 
+    clearSessionState(workerSessionID);
     roleCache.set(router.id, true);
     return binding;
   };
@@ -339,35 +453,151 @@ const createRuntime = (ctx: PluginContext) => {
     return binding;
   };
 
-  const textBuffers = new Map<string, { messageID: string; parts: Map<number, string> }>();
-
-  const rememberText = (sessionID: string, messageID: string, ordinal: number, text: string): void => {
-    let buffer = textBuffers.get(sessionID);
-    if (!buffer || buffer.messageID !== messageID) {
-      buffer = { messageID, parts: new Map() };
-      textBuffers.set(sessionID, buffer);
+  const ensureMessage = (state: ExecutionState, messageID: string): Map<number, string> => {
+    if (!state.order.includes(messageID)) state.order.push(messageID);
+    let parts = state.texts.get(messageID);
+    if (!parts) {
+      parts = new Map();
+      state.texts.set(messageID, parts);
     }
-    buffer.parts.set(ordinal, text);
+    return parts;
   };
 
-  const takeFinalText = (sessionID: string): { messageID: string | null; text: string } => {
-    const buffer = textBuffers.get(sessionID);
-    if (!buffer) return { messageID: null, text: '' };
-    textBuffers.delete(sessionID);
-    const text = [...buffer.parts.entries()]
+  const textFromState = (state: ExecutionState, messageID: string): string => {
+    const parts = state.texts.get(messageID);
+    if (!parts) return '';
+    return [...parts.entries()]
       .sort(([a], [b]) => a - b)
       .map(([, value]) => value)
       .join('\n')
       .trim();
-    return { messageID: buffer.messageID, text };
+  };
+
+  const textFromContext = (message: ContextMessage): string => {
+    if (!Array.isArray(message.content)) return '';
+    return message.content
+      .filter((entry): entry is { type?: unknown; text?: unknown } => typeof entry === 'object' && entry !== null)
+      .filter((entry) => entry.type === 'text' && typeof entry.text === 'string')
+      .map((entry) => entry.text as string)
+      .join('\n')
+      .trim();
+  };
+
+  const isCompletedAssistant = (message: ContextMessage): boolean =>
+    message.error === undefined && message.time?.completed !== undefined;
+
+  const resolveFinalAssistants = async (
+    sessionID: string,
+    state: ExecutionState,
+  ): Promise<Array<{ messageID: string; text: string }>> => {
+    const observed = new Set(state.order);
+    for (const id of state.texts.keys()) observed.add(id);
+    if (observed.size === 0) return [];
+
+    const fallback = (): Array<{ messageID: string; text: string }> => {
+      const ids = state.order.length > 0 ? state.order : [...state.texts.keys()];
+      const lastID = ids.at(-1);
+      if (!lastID) return [];
+      return [{ messageID: lastID, text: textFromState(state, lastID) }];
+    };
+
+    if (!ctx.session.context) return fallback();
+    let messages: readonly ContextMessage[] | null = null;
+    try {
+      const raw = await ctx.session.context({ sessionID });
+      if (Array.isArray(raw)) messages = raw as ContextMessage[];
+    } catch (error) {
+      console.error(`[opencode-router] failed to read context for ${sessionID}: ${errorOf(error)}`);
+    }
+    if (!messages) return fallback();
+
+    const finals: Array<{ messageID: string; text: string }> = [];
+    let last: ContextMessage | null = null;
+    let sawObserved = false;
+    const flush = (): void => {
+      if (last && typeof last.id === 'string' && isCompletedAssistant(last)) {
+        finals.push({
+          messageID: last.id,
+          text: textFromContext(last) || textFromState(state, last.id),
+        });
+      }
+      last = null;
+    };
+    for (const message of messages) {
+      if (!message || typeof message !== 'object') continue;
+      if (message.type === 'assistant' && typeof message.id === 'string' && observed.has(message.id)) {
+        sawObserved = true;
+        last = message;
+        continue;
+      }
+      if (message.type === 'idle') flush();
+    }
+    flush();
+    return sawObserved ? finals : fallback();
+  };
+
+  const insertRouterReply = (binding: BindingRow, messageID: string, text: string): void => {
+    insertOutbox(db, {
+      id: `out_${randomUUID()}`,
+      bindingId: binding.id,
+      routerSessionId: binding.routerSessionId,
+      kind: 'router_reply',
+      payload: JSON.stringify({ sessionID: binding.routerSessionId, messageID, text, chatId: binding.chatId }),
+      idempotencyKey: `router_reply:${messageID}`,
+      createdAt: Date.now(),
+    });
+  };
+
+  const insertRouterFailure = (binding: BindingRow, key: string, payload: Record<string, unknown>): void => {
+    insertOutbox(db, {
+      id: `out_${randomUUID()}`,
+      bindingId: binding.id,
+      routerSessionId: binding.routerSessionId,
+      kind: 'router_failed',
+      payload: JSON.stringify({ sessionID: binding.routerSessionId, chatId: binding.chatId, ...payload }),
+      idempotencyKey: key,
+      createdAt: Date.now(),
+    });
   };
 
   const handleEvent = async (event: { id?: string; type: string; data?: unknown }): Promise<void> => {
     const data = (event.data ?? {}) as Record<string, unknown>;
+
     if (event.type === 'session.metadata.updated') {
       const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
       if (!sessionID) return;
-      roleCache.set(sessionID, readRouterMetadata(data.metadata) !== null);
+      if (Object.prototype.hasOwnProperty.call(data, 'metadata')) {
+        roleCache.set(sessionID, readRouterMetadata(data.metadata) !== null);
+      }
+      return;
+    }
+
+    if (event.type === 'session.moved') {
+      const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
+      if (!sessionID) return;
+      const location = data.location as { directory?: unknown } | undefined;
+      const directory = typeof location?.directory === 'string' ? location.directory : null;
+      if (!directory) return;
+      const binding = currentBindingForSession(sessionID);
+      if (binding) updateBindingDirectory(db, binding.id, resolve(directory));
+      return;
+    }
+
+    if (event.type === 'session.deleted') {
+      const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
+      if (sessionID) await cleanupDeletedSession(sessionID);
+      return;
+    }
+
+    if (event.type === 'session.step.started') {
+      const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
+      const messageID = typeof data.assistantMessageID === 'string' ? data.assistantMessageID : null;
+      if (!sessionID || !messageID) return;
+      const state = executions.get(sessionID);
+      if (!state) return;
+      const binding = currentBindingForSession(sessionID);
+      if (!binding || state.bindingId !== binding.id) return;
+      ensureMessage(state, messageID);
       return;
     }
 
@@ -376,57 +606,145 @@ const createRuntime = (ctx: PluginContext) => {
       const messageID = typeof data.assistantMessageID === 'string' ? data.assistantMessageID : null;
       const ordinal = typeof data.ordinal === 'number' ? data.ordinal : 0;
       const text = typeof data.text === 'string' ? data.text : '';
-      if (!sessionID || !messageID || !text) return;
-      if (!getBindingBySession(db, sessionID) && !getBindingByWorkerSession(db, sessionID)) return;
-      rememberText(sessionID, messageID, ordinal, text);
+      if (!sessionID || !messageID) return;
+      const state = executions.get(sessionID);
+      if (!state) return;
+      const binding = currentBindingForSession(sessionID);
+      if (!binding || state.bindingId !== binding.id) return;
+      const parts = ensureMessage(state, messageID);
+      parts.set(ordinal, text);
       return;
     }
 
-    if (event.type !== 'session.execution.succeeded' && event.type !== 'session.execution.failed') return;
+    if (event.type === 'session.execution.started') {
+      const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
+      if (!sessionID) return;
+      const binding = currentBindingForSession(sessionID);
+      if (!binding) return;
+      executions.set(sessionID, { bindingId: binding.id, order: [], texts: new Map() });
+      return;
+    }
+
+    if (event.type !== 'session.execution.succeeded'
+      && event.type !== 'session.execution.failed'
+      && event.type !== 'session.execution.interrupted') {
+      return;
+    }
+
     const sessionID = typeof data.sessionID === 'string' ? data.sessionID : null;
     if (!sessionID) return;
+    const state = executions.get(sessionID);
+    executions.delete(sessionID);
+    if (!state) return;
 
     const routerBinding = getBindingBySession(db, sessionID);
-    if (routerBinding && ownsDirectory(routerBinding.directory)) {
-      const { messageID, text } = takeFinalText(sessionID);
-      if (event.type !== 'session.execution.succeeded' || !messageID || !text) return;
-      insertOutbox(db, {
-        id: `out_${randomUUID()}`,
-        bindingId: routerBinding.id,
-        routerSessionId: sessionID,
-        kind: 'router_reply',
-        payload: JSON.stringify({ sessionID, messageID, text }),
-        idempotencyKey: `router_reply:${messageID}`,
-        createdAt: Date.now(),
+    if (routerBinding) {
+      if (state.bindingId !== routerBinding.id) return;
+      if (event.type === 'session.execution.succeeded') {
+        const finals = await resolveFinalAssistants(sessionID, state);
+        for (const final of finals) {
+          const text = final.text.trim();
+          if (text) insertRouterReply(routerBinding, final.messageID, text);
+        }
+        return;
+      }
+      if (event.type === 'session.execution.failed') {
+        insertRouterFailure(routerBinding, `router_failed:${event.id ?? `${sessionID}:${Date.now()}`}`, {
+          error: errorText(data.error),
+        });
+        return;
+      }
+      const reason = typeof data.reason === 'string' ? data.reason : 'unknown';
+      insertRouterFailure(routerBinding, `router_interrupted:${event.id ?? `${sessionID}:${Date.now()}`}`, {
+        error: `interrupted: ${reason}`,
+        reason,
       });
       return;
     }
 
     const workerBinding = getBindingByWorkerSession(db, sessionID);
-    if (!workerBinding || !ownsDirectory(workerBinding.directory)) return;
+    if (!workerBinding) return;
+    if (state.bindingId !== workerBinding.id) return;
+
     if (event.type === 'session.execution.succeeded') {
-      const { text } = takeFinalText(sessionID);
-      await wakeRouter(workerBinding.routerSessionId, `[worker reply]\n${text || '(worker finished without a text reply)'}`);
+      const finals = await resolveFinalAssistants(sessionID, state);
+      const replies = finals.filter((final) => final.text.trim().length > 0);
+      const pending = pendingWorkerInputs.get(sessionID) ?? 0;
+      pendingWorkerInputs.delete(sessionID);
+      if (replies.length > 0) {
+        for (const reply of replies) {
+          await wakeRouter(workerBinding, `[worker reply]\n${reply.text.trim()}`, `worker_reply:${sessionID}:${reply.messageID}`);
+        }
+      } else if (pending > 0) {
+        await wakeRouter(
+          workerBinding,
+          '[worker reply]\n(worker finished without a text reply)',
+          `worker_empty:${sessionID}:${event.id ?? Date.now()}`,
+        );
+      }
       return;
     }
-    takeFinalText(sessionID);
-    await wakeRouter(workerBinding.routerSessionId, `[worker failed]\n${errorText(data.error)}`);
+
+    pendingWorkerInputs.delete(sessionID);
+    if (event.type === 'session.execution.failed') {
+      await wakeRouter(
+        workerBinding,
+        `[worker failed]\n${errorText(data.error)}`,
+        `worker_failed:${sessionID}:${event.id ?? Date.now()}`,
+      );
+      return;
+    }
+    const reason = typeof data.reason === 'string' ? data.reason : 'unknown';
+    await wakeRouter(
+      workerBinding,
+      `[worker interrupted]\n${reason}`,
+      `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`,
+    );
   };
 
   const startEventLoop = (): AbortController => {
     const controller = new AbortController();
+    const retryTimer = setInterval(() => void flushPendingWakes(), 15_000);
+    retryTimer.unref?.();
+    controller.signal.addEventListener('abort', () => clearInterval(retryTimer), { once: true });
+    const types = [
+      'session.execution.started',
+      'session.execution.succeeded',
+      'session.execution.failed',
+      'session.execution.interrupted',
+      'session.step.started',
+      'session.text.ended',
+      'session.metadata.updated',
+      'session.deleted',
+      'session.moved',
+    ];
     void (async () => {
-      try {
-        for await (const event of ctx.event.subscribe({
-          types: ['session.text.ended', 'session.execution.succeeded', 'session.execution.failed', 'session.metadata.updated'],
-          signal: controller.signal,
-        })) {
-          await handleEvent(event);
+      let backoff = 250;
+      while (!controller.signal.aborted) {
+        try {
+          for await (const event of ctx.event.subscribe({ types, signal: controller.signal })) {
+            backoff = 250;
+            try {
+              await handleEvent(event);
+            } catch (error) {
+              console.error(`[opencode-router] event handler failed for ${event.type}: ${errorOf(error)}`);
+            }
+          }
+          if (controller.signal.aborted) break;
+          console.error('[opencode-router] event subscription ended; reconnecting');
+        } catch (error) {
+          if (controller.signal.aborted) break;
+          console.error(`[opencode-router] event subscription failed: ${errorOf(error)}`);
         }
-      } catch (error) {
-        if (!controller.signal.aborted) {
-          console.error(`[opencode-router] event subscription ended: ${errorOf(error)}`);
-        }
+        await new Promise<void>((resolveSleep) => {
+          const timer = setTimeout(resolveSleep, backoff);
+          timer.unref?.();
+          controller.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            resolveSleep();
+          }, { once: true });
+        });
+        backoff = Math.min(backoff * 2, 5000);
       }
     })();
     return controller;
@@ -453,6 +771,7 @@ const createRuntime = (ctx: PluginContext) => {
         } catch (error) {
           throw new Error(`worker_prompt_failed: ${errorOf(error)}`);
         }
+        pendingWorkerInputs.set(binding.workerSessionId, (pendingWorkerInputs.get(binding.workerSessionId) ?? 0) + 1);
         updateBindingLastActive(db, binding.id, Date.now());
         return result({ ok: true, workerSessionId: binding.workerSessionId });
       },
@@ -486,13 +805,19 @@ const createRuntime = (ctx: PluginContext) => {
       directory: ctx.location?.directory ?? null,
     }),
     unbind: async (input) => {
-      const binding = typeof input.bindingId === 'string'
-        ? getBindingById(db, input.bindingId)
-        : typeof input.chatId === 'string'
-          ? getBindingByChat(db, input.chatId)
+      const bindingId = typeof input.bindingId === 'string' ? input.bindingId.trim() : '';
+      const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+      const binding = bindingId
+        ? getBindingById(db, bindingId)
+        : chatId
+          ? getBindingByChat(db, chatId)
           : null;
       if (!binding) return { ok: false, error: 'binding_not_found' };
-      await detachBinding(binding);
+      try {
+        await detachBinding(binding);
+      } catch (error) {
+        return { ok: false, error: errorOf(error) };
+      }
       return { ok: true };
     },
     listBindings: async () => ({ ok: true, bindings: listBindingSummaries(db) }),
@@ -503,28 +828,28 @@ const createRuntime = (ctx: PluginContext) => {
       }),
     }),
     ackOutbox: async (input) => {
-      const id = typeof input.id === 'string' ? input.id : '';
+      const id = typeof input.id === 'string' ? input.id.trim() : '';
       if (!id) return { ok: false, error: 'id is required' };
       return { ok: true, changed: ackOutbox(db, id, Date.now()) };
     },
     drainOutbox: async (input) => {
       const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0 ? Math.floor(input.limit) : 100;
-      const rows = listOutbox(db, { status: 'pending' }).slice(0, limit);
-      if (input.ack === true) {
-        const now = Date.now();
-        for (const row of rows) ackOutbox(db, row.id, now);
-      }
-      return { ok: true, outbox: rows };
+      return { ok: true, outbox: drainOutboxRows(db, limit, input.ack === true) };
     },
     inboundMessage: async (input) => {
       const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
       const text = typeof input.text === 'string' ? input.text.trim() : '';
+      const messageId = typeof input.messageId === 'string' && input.messageId.trim() ? input.messageId.trim() : undefined;
       if (!chatId || !text) return { ok: false, error: 'chatId and text are required' };
       const binding = getBindingByChat(db, chatId);
       if (!binding) return { ok: false, error: 'chat_not_bound' };
       updateBindingLastActive(db, binding.id, Date.now());
       try {
-        await ctx.session.prompt({ sessionID: binding.routerSessionId, text });
+        await ctx.session.prompt({
+          sessionID: binding.routerSessionId,
+          text,
+          ...(messageId ? { id: deterministicMessageId('im', messageId) } : {}),
+        });
       } catch (error) {
         return { ok: false, error: `router_prompt_failed: ${errorOf(error)}` };
       }
@@ -536,7 +861,7 @@ const createRuntime = (ctx: PluginContext) => {
       };
     },
     touch: async (input) => {
-      const binding = getBindingByChat(db, String(input.chatId ?? ''));
+      const binding = getBindingByChat(db, String(input.chatId ?? '').trim());
       if (!binding) return { ok: false, error: 'binding_not_found' };
       updateBindingLastActive(db, binding.id, Date.now());
       return { ok: true };
@@ -548,6 +873,8 @@ const createRuntime = (ctx: PluginContext) => {
     commandDefinitions,
     handlers,
     isRouterSession,
+    handleEvent,
+    flushPendingWakes,
     startEventLoop,
   };
 };
@@ -555,7 +882,7 @@ const createRuntime = (ctx: PluginContext) => {
 export default {
   id: PLUGIN_ID,
   setup: async (ctx: PluginContext) => {
-    const runtime = createRuntime(ctx);
+    const runtime = createRouterRuntime(ctx);
 
     await ctx.agent.transform((editor) => {
       editor.update(ROUTER_AGENT_ID, (config) => {
@@ -563,12 +890,6 @@ export default {
         config.description = 'OpenCode Router agent: IM-facing layer for one attached worker session.';
         config.mode = 'primary';
         config.hidden = true;
-        config.request = {
-          ...(typeof config.request === 'object' && config.request !== null ? config.request : {}),
-          settings: {},
-          headers: {},
-          body: {},
-        };
         config.permissions = ROUTER_PERMISSIONS;
       });
     });
@@ -607,6 +928,7 @@ export default {
     }
 
     const controller = runtime.startEventLoop();
+    void runtime.flushPendingWakes();
     return () => {
       controller.abort();
     };

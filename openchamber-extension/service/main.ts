@@ -1,7 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import http from 'node:http';
+import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import {
   listBindingSummaries,
   openRouterDb,
@@ -33,52 +35,56 @@ const schemaInfo = (db: DatabaseSync | null): { dbVersion: number | null; suppor
   return {
     dbVersion,
     supportedVersion: SCHEMA_VERSION,
-    compatible: dbVersion === null || dbVersion === SCHEMA_VERSION,
+    compatible: db !== null && dbVersion === SCHEMA_VERSION,
   };
 };
 
-const withReadDb = <T>(run: (db: DatabaseSync | null, reason?: string) => T): T => {
+export const buildBindingsPayload = (): BindingsPayload => {
+  const observedAt = new Date().toISOString();
   const path = resolveRouterDbPath();
-  if (!existsSync(path)) return run(null, 'database-missing');
+  if (!existsSync(path)) {
+    return {
+      observedAt,
+      ready: false,
+      reason: 'database-missing',
+      schema: schemaInfo(null),
+      bindings: [],
+    };
+  }
+
   let db: DatabaseSync | null = null;
   try {
     db = openRouterDb({ readOnly: true, path });
-    return run(db);
+    const schema = schemaInfo(db);
+    if (!schema.compatible) {
+      return {
+        observedAt,
+        ready: false,
+        reason: schema.dbVersion === null
+          ? 'schema-unversioned'
+          : `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
+        schema,
+        bindings: [],
+      };
+    }
+    return {
+      observedAt,
+      ready: true,
+      schema,
+      bindings: listBindingSummaries(db),
+    };
   } catch (error) {
-    return run(null, `database-open-failed: ${reasonOf(error)}`);
+    return {
+      observedAt,
+      ready: false,
+      reason: `database-query-failed: ${reasonOf(error)}`,
+      schema: schemaInfo(db),
+      bindings: [],
+    };
   } finally {
     db?.close();
   }
 };
-
-export const buildBindingsPayload = (): BindingsPayload => withReadDb((db, reason) => {
-  const observedAt = new Date().toISOString();
-  const schema = schemaInfo(db);
-  if (!db) {
-    return {
-      observedAt,
-      ready: false,
-      reason: reason ?? 'database-unavailable',
-      schema,
-      bindings: [],
-    };
-  }
-  if (!schema.compatible) {
-    return {
-      observedAt,
-      ready: false,
-      reason: `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
-      schema,
-      bindings: [],
-    };
-  }
-  return {
-    observedAt,
-    ready: true,
-    schema,
-    bindings: listBindingSummaries(db),
-  };
-});
 
 export const createRouterService = (token: string): http.Server => {
   if (!token) throw new Error('service token is required');
@@ -141,8 +147,16 @@ const main = (): void => {
   process.on('SIGINT', shutdown);
 };
 
-const isEntry = process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href;
-if (isEntry) {
+const isEntry = (): boolean => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isEntry()) {
   try {
     main();
   } catch (error) {
