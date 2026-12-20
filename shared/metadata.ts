@@ -6,13 +6,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 export const readRouterMetadata = (metadata: unknown): AgentRouterMetadata | null => {
   if (!isRecord(metadata) || !isRecord(metadata.agentRouter)) return null;
   const value = metadata.agentRouter;
-  if (value.version !== 1) return null;
-  if (value.role !== 'router' && value.role !== 'worker') return null;
-  const result: AgentRouterMetadata = { version: 1, role: value.role };
+  if (value.version !== 1 || value.role !== 'router') return null;
+  const result: AgentRouterMetadata = { version: 1, role: 'router' };
   if (typeof value.bindingId === 'string') result.bindingId = value.bindingId;
   if (typeof value.chatId === 'string') result.chatId = value.chatId;
-  if (typeof value.routerSessionId === 'string') result.routerSessionId = value.routerSessionId;
-  if (typeof value.taskId === 'string') result.taskId = value.taskId;
   return result;
 };
 

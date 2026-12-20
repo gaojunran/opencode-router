@@ -94,7 +94,7 @@ const renderBindings = (): void => {
   if (bindings.length === 0) {
     empty = mountEmpty(contentSlot, {
       title: 'No router sessions yet',
-      body: 'Bind a group chat to a session with the OpenCode Router plugin, then refresh this panel.',
+      body: 'Run /router-attach <chat> in a worker session to create a router session, then refresh this panel.',
       action: { label: 'Refresh', onClick: () => void load() },
     });
     return;
@@ -104,13 +104,8 @@ const renderBindings = (): void => {
     items: bindings.map((binding) => ({
       id: binding.id,
       title: binding.chatTitle || binding.chatId,
-      subtitle: `${binding.channel} · ${binding.directory || 'unknown directory'}`,
-      meta: binding.activeTaskCount > 0
-        ? `${binding.activeTaskCount} active`
-        : binding.pendingOutboxCount > 0
-          ? `${binding.pendingOutboxCount} pending`
-          : undefined,
-      badge: binding.activeTaskCount > 0 ? { label: 'active', tone: 'info' } : undefined,
+      subtitle: `${binding.channel} · worker ${binding.workerSessionId.slice(0, 12)}…`,
+      meta: binding.pendingOutboxCount > 0 ? `${binding.pendingOutboxCount} pending` : undefined,
     })),
     onSelect: (id) => void openRouterSession(id),
   });

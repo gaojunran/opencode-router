@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
-var SCHEMA_VERSION = 1;
+var SCHEMA_VERSION = 2;
 
 // shared/db.ts
 var SCHEMA_SQL = `
@@ -22,28 +22,12 @@ CREATE TABLE IF NOT EXISTS bindings (
   channel TEXT NOT NULL DEFAULT 'local',
   chat_title TEXT,
   router_session_id TEXT NOT NULL UNIQUE,
+  worker_session_id TEXT NOT NULL UNIQUE,
   directory TEXT,
-  was_archived INTEGER NOT NULL DEFAULT 0,
-  previous_permissions TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER
 );
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  binding_id TEXT NOT NULL,
-  router_session_id TEXT NOT NULL,
-  worker_session_id TEXT NOT NULL UNIQUE,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  completed_at INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS tasks_binding_id ON tasks(binding_id);
-CREATE INDEX IF NOT EXISTS tasks_router_session_id ON tasks(router_session_id);
 
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY,
@@ -70,11 +54,17 @@ var openRouterDb = (options = {}) => {
   if (!options.readOnly) {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
-    db.exec(SCHEMA_SQL);
-    const bindingColumns = db.prepare("PRAGMA table_info(bindings)").all();
-    if (!bindingColumns.some((column) => column.name === "previous_permissions")) {
-      db.exec("ALTER TABLE bindings ADD COLUMN previous_permissions TEXT");
+    const previous = (() => {
+      try {
+        return db.prepare("SELECT version FROM schema_version LIMIT 1").get();
+      } catch {
+        return;
+      }
+    })();
+    if (previous?.version !== undefined && previous.version !== SCHEMA_VERSION) {
+      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
     }
+    db.exec(SCHEMA_SQL);
     const row = db.prepare("SELECT version FROM schema_version LIMIT 1").get();
     if (!row) {
       db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(SCHEMA_VERSION);
@@ -88,9 +78,8 @@ var toBinding = (row) => ({
   channel: row.channel,
   chatTitle: row.chat_title,
   routerSessionId: row.router_session_id,
+  workerSessionId: row.worker_session_id,
   directory: row.directory,
-  wasArchived: row.was_archived === 1,
-  previousPermissions: row.previous_permissions ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   lastActiveAt: row.last_active_at
@@ -107,12 +96,16 @@ var getBindingBySession = (db, routerSessionId) => {
   const row = db.prepare("SELECT * FROM bindings WHERE router_session_id = ?").get(routerSessionId);
   return row ? toBinding(row) : null;
 };
+var getBindingByWorkerSession = (db, workerSessionId) => {
+  const row = db.prepare("SELECT * FROM bindings WHERE worker_session_id = ?").get(workerSessionId);
+  return row ? toBinding(row) : null;
+};
 var insertBinding = (db, binding) => {
   db.prepare(`
     INSERT INTO bindings (
-      id, chat_id, channel, chat_title, router_session_id, directory, was_archived, previous_permissions, created_at, updated_at, last_active_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(binding.id, binding.chatId, binding.channel, binding.chatTitle, binding.routerSessionId, binding.directory, binding.wasArchived ? 1 : 0, binding.previousPermissions, binding.createdAt, binding.updatedAt, binding.lastActiveAt);
+      id, chat_id, channel, chat_title, router_session_id, worker_session_id, directory, created_at, updated_at, last_active_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(binding.id, binding.chatId, binding.channel, binding.chatTitle, binding.routerSessionId, binding.workerSessionId, binding.directory, binding.createdAt, binding.updatedAt, binding.lastActiveAt);
 };
 var deleteBinding = (db, id) => {
   db.prepare("DELETE FROM bindings WHERE id = ?").run(id);
@@ -124,60 +117,14 @@ var listBindingSummaries = (db) => {
   const rows = db.prepare(`
     SELECT
       b.*,
-      (SELECT COUNT(*) FROM tasks t WHERE t.binding_id = b.id AND t.status = 'running') AS active_task_count,
       (SELECT COUNT(*) FROM outbox o WHERE o.binding_id = b.id AND o.status = 'pending') AS pending_outbox_count
     FROM bindings b
     ORDER BY b.created_at ASC
   `).all();
   return rows.map((row) => ({
     ...toBinding(row),
-    activeTaskCount: Number(row.active_task_count),
     pendingOutboxCount: Number(row.pending_outbox_count)
   }));
-};
-var toTask = (row) => ({
-  id: row.id,
-  bindingId: row.binding_id,
-  routerSessionId: row.router_session_id,
-  workerSessionId: row.worker_session_id,
-  title: row.title,
-  status: row.status,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-  completedAt: row.completed_at
-});
-var listTasks = (db, filter = {}) => {
-  const clauses = [];
-  const values = [];
-  if (filter.bindingId) {
-    clauses.push("binding_id = ?");
-    values.push(filter.bindingId);
-  }
-  if (filter.routerSessionId) {
-    clauses.push("router_session_id = ?");
-    values.push(filter.routerSessionId);
-  }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at ASC`).all(...values);
-  return rows.map(toTask);
-};
-var getTaskById = (db, id) => {
-  const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id);
-  return row ? toTask(row) : null;
-};
-var getTaskByWorkerSession = (db, workerSessionId) => {
-  const row = db.prepare("SELECT * FROM tasks WHERE worker_session_id = ?").get(workerSessionId);
-  return row ? toTask(row) : null;
-};
-var insertTask = (db, task) => {
-  db.prepare(`
-    INSERT INTO tasks (id, binding_id, router_session_id, worker_session_id, title, status, created_at, updated_at, completed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(task.id, task.bindingId, task.routerSessionId, task.workerSessionId, task.title, task.status, task.createdAt, task.updatedAt, task.completedAt);
-};
-var updateTaskStatus = (db, id, status, updatedAt) => {
-  const completedAt = status === "running" ? null : updatedAt;
-  db.prepare("UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?").run(status, updatedAt, completedAt, id);
 };
 var toOutbox = (row) => ({
   id: row.id,
@@ -219,59 +166,39 @@ var readRouterMetadata = (metadata) => {
   if (!isRecord(metadata) || !isRecord(metadata.agentRouter))
     return null;
   const value = metadata.agentRouter;
-  if (value.version !== 1)
+  if (value.version !== 1 || value.role !== "router")
     return null;
-  if (value.role !== "router" && value.role !== "worker")
-    return null;
-  const result = { version: 1, role: value.role };
+  const result = { version: 1, role: "router" };
   if (typeof value.bindingId === "string")
     result.bindingId = value.bindingId;
   if (typeof value.chatId === "string")
     result.chatId = value.chatId;
-  if (typeof value.routerSessionId === "string")
-    result.routerSessionId = value.routerSessionId;
-  if (typeof value.taskId === "string")
-    result.taskId = value.taskId;
   return result;
-};
-var withRouterMetadata = (metadata, router) => ({
-  ...isRecord(metadata) ? metadata : {},
-  agentRouter: router
-});
-var withoutRouterMetadata = (metadata) => {
-  const next = { ...isRecord(metadata) ? metadata : {} };
-  delete next.agentRouter;
-  return next;
 };
 
 // opencode-plugin/src/index.ts
 var PLUGIN_ID = "opencode-router";
-var PLUGIN_VERSION = "0.2.0";
+var PLUGIN_VERSION = "0.3.0";
 var RPC_ID = "opencode-router";
 var ROUTER_AGENT_ID = "router";
-var DEFAULT_WORKER_AGENT = "build";
-var ROUTER_TOOL_NAMES = new Set([
-  "router_dispatch",
-  "router_list_tasks",
-  "router_send_to_task",
-  "router_cancel_task"
-]);
-var WORKER_REPORT_TOOL = "router_report";
+var ROUTER_TOOL = "router_forward_to_worker";
 var ROUTER_PERMISSIONS = [
   { action: "*", resource: "*", effect: "deny" },
-  ...[...ROUTER_TOOL_NAMES].map((action) => ({ action, resource: "*", effect: "allow" }))
+  { action: ROUTER_TOOL, resource: "*", effect: "allow" }
 ];
-var ROUTER_SYSTEM_PROMPT = `You are the OpenCode Router. Your job is to route group-chat messages to coding-agent worker sessions and summarize their results.
+var ROUTER_SYSTEM_PROMPT = `You are the OpenCode Router: the IM-facing layer for one attached worker session.
 
-Do not implement tasks yourself. Use the router tools to dispatch work, check tasks, send follow-ups, or cancel work. Keep replies concise and suitable for the originating chat.
+You receive group-chat messages as user messages, and worker outputs as synthetic messages beginning with [worker reply] or [worker failed].
+The worker is a normal coding session: it does not know about IM or any router-specific tool, and it only receives ordinary messages from you.
 
-Available tools:
-- router_dispatch: create a worker session for a task and send it the initial prompt.
-- router_list_tasks: list tasks owned by this router and their current status.
-- router_send_to_task: send a follow-up message to an existing worker.
-- router_cancel_task: interrupt a running worker and cancel its task.
+Your responsibilities:
+- Decide what should happen with each group message. You may answer directly, ignore background chatter, or forward work to the attached worker with router_forward_to_worker.
+- When forwarding, write a clear, self-contained message for the worker. Do not mention IM internals or ask it to call router tools.
+- When a [worker reply] arrives, decide how to present it to the group: summarize or format it to a suitable length and tone. Your final assistant text is what gets sent back to the group.
+- When a [worker failed] arrives, explain the failure concisely or stay silent if appropriate.
+- Do not implement coding tasks yourself. You only coordinate and communicate.
 
-Workers report back with router_report, and their reports arrive as synthetic messages. When a worker reports, summarize the useful result for the user instead of repeating the raw report verbatim.`;
+If nothing should be sent to the group, produce no final text.`;
 var DB_SYMBOL = Symbol.for("opencode-router.db");
 var globalState = globalThis;
 var getDb = () => {
@@ -281,6 +208,21 @@ var getDb = () => {
   return globalState[DB_SYMBOL];
 };
 var errorOf = (error) => error instanceof Error ? error.message : String(error);
+var errorText = (error) => {
+  if (typeof error === "string")
+    return error;
+  if (error && typeof error === "object") {
+    const record = error;
+    if (typeof record.message === "string")
+      return record.message;
+    try {
+      return JSON.stringify(error);
+    } catch {
+      return String(error);
+    }
+  }
+  return String(error);
+};
 var jsonObject = (properties, required = []) => ({
   type: "object",
   properties,
@@ -297,15 +239,6 @@ var RPC_DEFINITION = {
       input: jsonObject({}),
       output: jsonObject({ ok: { type: "boolean" }, version: { type: "string" }, dbPath: { type: "string" }, schemaVersion: { type: "number" } }, ["ok"])
     },
-    bind: {
-      input: jsonObject({
-        chatId: { type: "string" },
-        sessionId: { type: "string" },
-        channel: { type: "string" },
-        chatTitle: { type: "string" }
-      }, ["chatId", "sessionId"]),
-      output: jsonObject({ ok: { type: "boolean" }, error: { type: "string" }, binding: { type: "object" } }, ["ok"])
-    },
     unbind: {
       input: jsonObject({ chatId: { type: "string" }, bindingId: { type: "string" } }),
       output: jsonObject({ ok: { type: "boolean" }, error: { type: "string" } }, ["ok"])
@@ -313,10 +246,6 @@ var RPC_DEFINITION = {
     listBindings: {
       input: jsonObject({}),
       output: jsonObject({ ok: { type: "boolean" }, bindings: { type: "array" } }, ["ok"])
-    },
-    listTasks: {
-      input: jsonObject({ bindingId: { type: "string" }, routerSessionId: { type: "string" } }),
-      output: jsonObject({ ok: { type: "boolean" }, tasks: { type: "array" } }, ["ok"])
     },
     listOutbox: {
       input: jsonObject({ status: { type: "string" } }),
@@ -332,7 +261,13 @@ var RPC_DEFINITION = {
     },
     inboundMessage: {
       input: jsonObject({ chatId: { type: "string" }, text: { type: "string" } }, ["chatId", "text"]),
-      output: jsonObject({ ok: { type: "boolean" }, error: { type: "string" }, bindingId: { type: "string" }, routerSessionId: { type: "string" } }, ["ok"])
+      output: jsonObject({
+        ok: { type: "boolean" },
+        error: { type: "string" },
+        bindingId: { type: "string" },
+        routerSessionId: { type: "string" },
+        workerSessionId: { type: "string" }
+      }, ["ok"])
     },
     touch: {
       input: jsonObject({ chatId: { type: "string" } }, ["chatId"]),
@@ -350,32 +285,25 @@ var createRuntime = (ctx) => {
       return true;
     return directory === current;
   };
-  const roleOf = async (sessionID) => {
+  const isRouterSession = async (sessionID) => {
     if (roleCache.has(sessionID))
-      return roleCache.get(sessionID) ?? null;
+      return roleCache.get(sessionID) === true;
     try {
       const session = await ctx.session.get({ sessionID });
-      const role = readRouterMetadata(session.metadata)?.role ?? null;
-      roleCache.set(sessionID, role);
-      return role;
+      const isRouter = readRouterMetadata(session.metadata) !== null;
+      roleCache.set(sessionID, isRouter);
+      return isRouter;
     } catch {
-      return null;
+      return false;
     }
   };
-  const requireRouter = async (sessionID) => {
-    if (await roleOf(sessionID) !== "router")
+  const requireRouterBinding = async (sessionID) => {
+    if (!await isRouterSession(sessionID))
       throw new Error("router tool is only available in a router session");
     const binding = getBindingBySession(db, sessionID);
     if (!binding)
       throw new Error("router session is not bound to a chat");
     return binding;
-  };
-  const requireRouterTask = async (sessionID, taskId) => {
-    await requireRouter(sessionID);
-    const task = getTaskById(db, taskId);
-    if (!task || task.routerSessionId !== sessionID)
-      throw new Error(`task not found: ${taskId}`);
-    return task;
   };
   const wakeRouter = async (routerSessionId, text) => {
     try {
@@ -386,23 +314,117 @@ var createRuntime = (ctx) => {
       return false;
     }
   };
-  const reportText = (input) => `[opencode-router report]
-taskId: ${input.taskId}
-workerSessionId: ${input.workerSessionId}
-status: ${input.status}
-summary:
-${input.summary}`;
+  const removeRouterSession = async (routerSessionId) => {
+    if (!ctx.session.remove)
+      return;
+    try {
+      await ctx.session.remove({ sessionID: routerSessionId });
+    } catch (error) {
+      console.error(`[opencode-router] failed to remove router session ${routerSessionId}: ${errorOf(error)}`);
+    }
+  };
+  const detachBinding = async (binding) => {
+    deleteBinding(db, binding.id);
+    roleCache.delete(binding.routerSessionId);
+    await removeRouterSession(binding.routerSessionId);
+  };
+  const attachWorkerToChat = async (workerSessionID, rawChat) => {
+    const chatId = rawChat.trim();
+    if (!chatId)
+      throw new Error("usage: /router-attach <chatId-or-name>");
+    if (await isRouterSession(workerSessionID))
+      throw new Error("cannot attach from a router session");
+    const existingChat = getBindingByChat(db, chatId);
+    if (existingChat)
+      throw new Error(`chat is already bound: ${chatId}`);
+    const existingWorker = getBindingByWorkerSession(db, workerSessionID);
+    if (existingWorker)
+      throw new Error(`worker session is already attached to chat: ${existingWorker.chatId}`);
+    let worker;
+    try {
+      worker = await ctx.session.get({ sessionID: workerSessionID });
+    } catch (error) {
+      throw new Error(`worker session not found: ${errorOf(error)}`);
+    }
+    if (readRouterMetadata(worker.metadata))
+      throw new Error("router sessions cannot be attached as workers");
+    const bindingId = `bind_${randomUUID()}`;
+    const now = Date.now();
+    const directory = worker.location?.directory ?? worker.directory ?? ctx.location?.directory ?? null;
+    const routerMeta = { version: 1, role: "router", bindingId, chatId };
+    let router;
+    try {
+      router = await ctx.session.create({
+        title: `Router · ${chatId}`,
+        agent: ROUTER_AGENT_ID,
+        metadata: { agentRouter: routerMeta }
+      });
+    } catch (error) {
+      throw new Error(`router_session_create_failed: ${errorOf(error)}`);
+    }
+    try {
+      await ctx.session.update({
+        sessionID: router.id,
+        archived: true,
+        permissions: ROUTER_PERMISSIONS
+      });
+    } catch (error) {
+      await removeRouterSession(router.id);
+      throw new Error(`router_session_update_failed: ${errorOf(error)}`);
+    }
+    const binding = {
+      id: bindingId,
+      chatId,
+      channel: "local",
+      chatTitle: chatId,
+      routerSessionId: router.id,
+      workerSessionId: workerSessionID,
+      directory,
+      createdAt: now,
+      updatedAt: now,
+      lastActiveAt: now
+    };
+    try {
+      insertBinding(db, binding);
+    } catch (error) {
+      await removeRouterSession(router.id);
+      throw new Error(`binding_insert_failed: ${errorOf(error)}`);
+    }
+    roleCache.set(router.id, true);
+    return binding;
+  };
+  const detachWorker = async (workerSessionID) => {
+    const binding = getBindingByWorkerSession(db, workerSessionID);
+    if (!binding)
+      throw new Error("this worker session is not attached to any chat");
+    await detachBinding(binding);
+    return binding;
+  };
+  const textBuffers = new Map;
+  const rememberText = (sessionID, messageID, ordinal, text) => {
+    let buffer = textBuffers.get(sessionID);
+    if (!buffer || buffer.messageID !== messageID) {
+      buffer = { messageID, parts: new Map };
+      textBuffers.set(sessionID, buffer);
+    }
+    buffer.parts.set(ordinal, text);
+  };
+  const takeFinalText = (sessionID) => {
+    const buffer = textBuffers.get(sessionID);
+    if (!buffer)
+      return { messageID: null, text: "" };
+    textBuffers.delete(sessionID);
+    const text = [...buffer.parts.entries()].sort(([a], [b]) => a - b).map(([, value]) => value).join(`
+`).trim();
+    return { messageID: buffer.messageID, text };
+  };
   const handleEvent = async (event) => {
     const data = event.data ?? {};
     if (event.type === "session.metadata.updated") {
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : null;
       if (!sessionID)
         return;
-      const role = readRouterMetadata(data.metadata)?.role ?? null;
-      if (role)
-        roleCache.set(sessionID, role);
-      else
-        roleCache.delete(sessionID);
+      roleCache.set(sessionID, readRouterMetadata(data.metadata) !== null);
       return;
     }
     if (event.type === "session.text.ended") {
@@ -410,57 +432,46 @@ ${input.summary}`;
       const messageID = typeof data.assistantMessageID === "string" ? data.assistantMessageID : null;
       const ordinal = typeof data.ordinal === "number" ? data.ordinal : 0;
       const text = typeof data.text === "string" ? data.text : "";
-      if (!sessionID || !messageID || !text.trim())
+      if (!sessionID || !messageID || !text)
         return;
-      const binding = getBindingBySession(db, sessionID);
-      if (!binding || !ownsDirectory(binding.directory))
+      if (!getBindingBySession(db, sessionID) && !getBindingByWorkerSession(db, sessionID))
         return;
-      const createdAt = Date.now();
+      rememberText(sessionID, messageID, ordinal, text);
+      return;
+    }
+    if (event.type !== "session.execution.succeeded" && event.type !== "session.execution.failed")
+      return;
+    const sessionID = typeof data.sessionID === "string" ? data.sessionID : null;
+    if (!sessionID)
+      return;
+    const routerBinding = getBindingBySession(db, sessionID);
+    if (routerBinding && ownsDirectory(routerBinding.directory)) {
+      const { messageID, text } = takeFinalText(sessionID);
+      if (event.type !== "session.execution.succeeded" || !messageID || !text)
+        return;
       insertOutbox(db, {
         id: `out_${randomUUID()}`,
-        bindingId: binding.id,
+        bindingId: routerBinding.id,
         routerSessionId: sessionID,
         kind: "router_reply",
-        payload: JSON.stringify({ sessionID, messageID, ordinal, text }),
-        idempotencyKey: `router_reply:${messageID}:${ordinal}`,
-        createdAt
+        payload: JSON.stringify({ sessionID, messageID, text }),
+        idempotencyKey: `router_reply:${messageID}`,
+        createdAt: Date.now()
       });
       return;
     }
-    if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
-      const sessionID = typeof data.sessionID === "string" ? data.sessionID : null;
-      if (!sessionID)
-        return;
-      const task = getTaskByWorkerSession(db, sessionID);
-      if (!task || task.status !== "running")
-        return;
-      const binding = getBindingById(db, task.bindingId);
-      if (!binding || !ownsDirectory(binding.directory))
-        return;
-      const succeeded = event.type === "session.execution.succeeded";
-      const status = succeeded ? "completed" : "failed";
-      const now = Date.now();
-      updateTaskStatus(db, task.id, status, now);
-      const summary = succeeded ? "Worker execution finished without calling router_report." : `Worker execution failed: ${errorOf(data.error)}`;
-      const reportId = `rep_${randomUUID()}`;
-      const { inserted } = insertOutbox(db, {
-        id: reportId,
-        bindingId: task.bindingId,
-        routerSessionId: task.routerSessionId,
-        kind: "worker_finished",
-        payload: JSON.stringify({ reportId, taskId: task.id, workerSessionId: sessionID, routerSessionId: task.routerSessionId, status, summary }),
-        idempotencyKey: `worker_finished:${task.id}:${status}:${event.id ?? now}`,
-        createdAt: now
-      });
-      if (inserted) {
-        await wakeRouter(task.routerSessionId, reportText({
-          taskId: task.id,
-          workerSessionId: sessionID,
-          status: "done_without_report",
-          summary
-        }));
-      }
+    const workerBinding = getBindingByWorkerSession(db, sessionID);
+    if (!workerBinding || !ownsDirectory(workerBinding.directory))
+      return;
+    if (event.type === "session.execution.succeeded") {
+      const { text } = takeFinalText(sessionID);
+      await wakeRouter(workerBinding.routerSessionId, `[worker reply]
+${text || "(worker finished without a text reply)"}`);
+      return;
     }
+    takeFinalText(sessionID);
+    await wakeRouter(workerBinding.routerSessionId, `[worker failed]
+${errorText(data.error)}`);
   };
   const startEventLoop = () => {
     const controller = new AbortController;
@@ -480,293 +491,44 @@ ${input.summary}`;
     })();
     return controller;
   };
-  const bindSession = async (input) => {
-    const chatId = input.chatId?.trim();
-    const sessionId = input.sessionId?.trim();
-    if (!chatId || !sessionId)
-      return { ok: false, error: "chatId and sessionId are required" };
-    const existingChat = getBindingByChat(db, chatId);
-    if (existingChat)
-      return { ok: false, error: "chat_already_bound", binding: existingChat };
-    let session;
-    try {
-      session = await ctx.session.get({ sessionID: sessionId });
-    } catch (error) {
-      return { ok: false, error: `session_not_found: ${errorOf(error)}` };
-    }
-    const existingSession = getBindingBySession(db, sessionId);
-    if (existingSession)
-      return { ok: false, error: "session_already_bound", binding: existingSession };
-    const currentMeta = readRouterMetadata(session.metadata);
-    if (currentMeta?.role === "worker")
-      return { ok: false, error: "session_is_worker" };
-    const bindingId = `bind_${randomUUID()}`;
-    const now = Date.now();
-    const wasArchived = Boolean(session.time?.archived);
-    const previousPermissions = Array.isArray(session.permissions) ? JSON.stringify(session.permissions) : null;
-    const routerMeta = { version: 1, role: "router", bindingId, chatId };
-    const metadata = withRouterMetadata(session.metadata, routerMeta);
-    const binding = {
-      id: bindingId,
-      chatId,
-      channel: input.channel?.trim() || "local",
-      chatTitle: input.chatTitle?.trim() || session.title || null,
-      routerSessionId: sessionId,
-      directory: session.location?.directory ?? session.directory ?? ctx.location?.directory ?? null,
-      wasArchived,
-      previousPermissions,
-      createdAt: now,
-      updatedAt: now,
-      lastActiveAt: now
-    };
-    try {
-      await ctx.session.update({
-        sessionID: sessionId,
-        metadata,
-        permissions: ROUTER_PERMISSIONS,
-        ...wasArchived ? {} : { archived: true }
-      });
-    } catch (error) {
-      return { ok: false, error: `session_update_failed: ${errorOf(error)}` };
-    }
-    try {
-      insertBinding(db, binding);
-    } catch (error) {
-      await ctx.session.update({
-        sessionID: sessionId,
-        metadata: session.metadata ?? {},
-        permissions: session.permissions ?? [],
-        ...wasArchived ? {} : { archived: false }
-      }).catch(() => {
-        return;
-      });
-      return { ok: false, error: `binding_insert_failed: ${errorOf(error)}` };
-    }
-    roleCache.set(sessionId, "router");
-    return { ok: true, binding };
-  };
-  const unbindSession = async (input) => {
-    const binding = input.bindingId ? getBindingById(db, input.bindingId) : input.chatId ? getBindingByChat(db, input.chatId) : null;
-    if (!binding)
-      return { ok: false, error: "binding_not_found" };
-    let session = null;
-    try {
-      session = await ctx.session.get({ sessionID: binding.routerSessionId });
-    } catch {
-      session = null;
-    }
-    if (session) {
-      let previousPermissions = [];
-      if (binding.previousPermissions) {
-        try {
-          const parsed = JSON.parse(binding.previousPermissions);
-          if (Array.isArray(parsed))
-            previousPermissions = parsed;
-        } catch {
-          previousPermissions = [];
-        }
-      }
-      try {
-        await ctx.session.update({
-          sessionID: binding.routerSessionId,
-          metadata: withoutRouterMetadata(session.metadata),
-          permissions: previousPermissions,
-          ...binding.wasArchived ? {} : { archived: false }
-        });
-      } catch (error) {
-        return { ok: false, error: `session_update_failed: ${errorOf(error)}` };
-      }
-    }
-    deleteBinding(db, binding.id);
-    roleCache.delete(binding.routerSessionId);
-    return { ok: true, removed: binding };
-  };
   const toolDefinitions = [
     {
-      name: "router_dispatch",
-      description: "Create a worker session for a task and send it the initial prompt. Use this instead of doing the work yourself.",
+      name: ROUTER_TOOL,
+      description: "Forward a message to the attached worker session. The worker is a normal coding session; send it a clear, self-contained message.",
       options: { codemode: false },
       input: jsonObject({
-        title: { type: "string", description: "Short task title for the worker session." },
-        prompt: { type: "string", description: "Complete task prompt for the worker." },
-        agent: { type: "string", description: "Optional worker agent id. Defaults to build." }
-      }, ["title", "prompt"]),
+        text: { type: "string", description: "Message to deliver to the attached worker session." }
+      }, ["text"]),
       execute: async (raw, context) => {
-        const binding = await requireRouter(context.sessionID);
+        const binding = await requireRouterBinding(context.sessionID);
         const input = raw ?? {};
-        const title = typeof input.title === "string" ? input.title.trim() : "";
-        const prompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-        if (!title || !prompt)
-          throw new Error("title and prompt are required");
-        const workerAgent = typeof input.agent === "string" && input.agent.trim() ? input.agent.trim() : DEFAULT_WORKER_AGENT;
-        const taskId = `task_${randomUUID()}`;
-        const now = Date.now();
-        const metadata = {
-          version: 1,
-          role: "worker",
-          routerSessionId: context.sessionID,
-          taskId,
-          bindingId: binding.id
-        };
-        let worker;
+        const text = typeof input.text === "string" ? input.text.trim() : "";
+        if (!text)
+          throw new Error("text is required");
         try {
-          worker = await ctx.session.create({
-            title: `Task: ${title}`,
-            agent: workerAgent,
-            metadata: { agentRouter: metadata }
-          });
-        } catch (error) {
-          throw new Error(`worker_create_failed: ${errorOf(error)}`);
-        }
-        roleCache.set(worker.id, "worker");
-        const task = {
-          id: taskId,
-          bindingId: binding.id,
-          routerSessionId: context.sessionID,
-          workerSessionId: worker.id,
-          title,
-          status: "running",
-          createdAt: now,
-          updatedAt: now,
-          completedAt: null
-        };
-        insertTask(db, task);
-        updateBindingLastActive(db, binding.id, now);
-        try {
-          await ctx.session.prompt({ sessionID: worker.id, text: prompt });
-        } catch (error) {
-          updateTaskStatus(db, taskId, "failed", Date.now());
-          throw new Error(`worker_prompt_failed: ${errorOf(error)}`);
-        }
-        return result({ ok: true, taskId, workerSessionId: worker.id, status: "running" });
-      }
-    },
-    {
-      name: "router_list_tasks",
-      description: "List tasks owned by this router session with their worker session ids and statuses.",
-      options: { codemode: false },
-      input: jsonObject({}),
-      execute: async (_raw, context) => {
-        await requireRouter(context.sessionID);
-        return result({ ok: true, tasks: listTasks(db, { routerSessionId: context.sessionID }) });
-      }
-    },
-    {
-      name: "router_send_to_task",
-      description: "Send a follow-up message to an existing worker session for a task owned by this router.",
-      options: { codemode: false },
-      input: jsonObject({
-        taskId: { type: "string" },
-        message: { type: "string" }
-      }, ["taskId", "message"]),
-      execute: async (raw, context) => {
-        const input = raw ?? {};
-        const taskId = typeof input.taskId === "string" ? input.taskId.trim() : "";
-        const message = typeof input.message === "string" ? input.message.trim() : "";
-        if (!taskId || !message)
-          throw new Error("taskId and message are required");
-        const task = await requireRouterTask(context.sessionID, taskId);
-        if (task.status === "cancelled")
-          throw new Error(`task is cancelled: ${taskId}`);
-        try {
-          await ctx.session.prompt({ sessionID: task.workerSessionId, text: message });
+          await ctx.session.prompt({ sessionID: binding.workerSessionId, text });
         } catch (error) {
           throw new Error(`worker_prompt_failed: ${errorOf(error)}`);
         }
-        const now = Date.now();
-        if (task.status !== "running")
-          updateTaskStatus(db, taskId, "running", now);
-        const binding = getBindingById(db, task.bindingId);
-        if (binding)
-          updateBindingLastActive(db, binding.id, now);
-        return result({ ok: true, taskId, workerSessionId: task.workerSessionId, status: "running" });
+        updateBindingLastActive(db, binding.id, Date.now());
+        return result({ ok: true, workerSessionId: binding.workerSessionId });
+      }
+    }
+  ];
+  const commandDefinitions = [
+    {
+      name: "router-attach",
+      description: "Attach this worker session to a chat by creating a router session for it.",
+      execute: async ({ sessionID, prompt }) => {
+        const raw = typeof prompt?.text === "string" ? prompt.text.replace(/^\/router-attach\b\s*/i, "").trim() : "";
+        await attachWorkerToChat(sessionID, raw);
       }
     },
     {
-      name: "router_cancel_task",
-      description: "Interrupt a running worker and mark its task cancelled.",
-      options: { codemode: false },
-      input: jsonObject({ taskId: { type: "string" } }, ["taskId"]),
-      execute: async (raw, context) => {
-        const input = raw ?? {};
-        const taskId = typeof input.taskId === "string" ? input.taskId.trim() : "";
-        if (!taskId)
-          throw new Error("taskId is required");
-        const task = await requireRouterTask(context.sessionID, taskId);
-        if (task.status !== "running") {
-          return result({ ok: true, taskId, workerSessionId: task.workerSessionId, status: task.status, changed: false });
-        }
-        try {
-          await ctx.session.interrupt({ sessionID: task.workerSessionId, resume: false });
-        } catch (error) {
-          throw new Error(`worker_interrupt_failed: ${errorOf(error)}`);
-        }
-        const now = Date.now();
-        updateTaskStatus(db, taskId, "cancelled", now);
-        const binding = getBindingById(db, task.bindingId);
-        if (binding)
-          updateBindingLastActive(db, binding.id, now);
-        return result({ ok: true, taskId, workerSessionId: task.workerSessionId, status: "cancelled", changed: true });
-      }
-    },
-    {
-      name: WORKER_REPORT_TOOL,
-      description: "Report progress, a blocker, completion, or failure for this worker task to the router.",
-      options: { codemode: false },
-      input: jsonObject({
-        status: { type: "string", enum: ["progress", "blocked", "done", "failed"] },
-        summary: { type: "string", description: "Concise report for the router and user." }
-      }, ["status", "summary"]),
-      execute: async (raw, context) => {
-        const role = await roleOf(context.sessionID);
-        if (role !== "worker")
-          throw new Error("router_report is only available in a worker session");
-        const input = raw ?? {};
-        const status = typeof input.status === "string" ? input.status : "";
-        const summary = typeof input.summary === "string" ? input.summary.trim() : "";
-        if (!["progress", "blocked", "done", "failed"].includes(status))
-          throw new Error("status must be progress, blocked, done, or failed");
-        if (!summary)
-          throw new Error("summary is required");
-        const session = await ctx.session.get({ sessionID: context.sessionID });
-        const meta = readRouterMetadata(session.metadata);
-        const taskId = meta?.taskId;
-        if (!taskId)
-          throw new Error("worker session has no task metadata");
-        const task = getTaskById(db, taskId);
-        if (!task || task.workerSessionId !== context.sessionID)
-          throw new Error(`task not found for worker: ${taskId}`);
-        const now = Date.now();
-        const nextStatus = status === "done" ? "completed" : status === "failed" ? "failed" : "running";
-        updateTaskStatus(db, task.id, nextStatus, now);
-        const reportId = `rep_${randomUUID()}`;
-        const idempotencyKey = status === "done" || status === "failed" ? `task_report:${task.id}:${status}:${context.messageID ?? reportId}` : `task_report:${task.id}:${status}:${reportId}`;
-        const { row, inserted } = insertOutbox(db, {
-          id: reportId,
-          bindingId: task.bindingId,
-          routerSessionId: task.routerSessionId,
-          kind: "task_report",
-          payload: JSON.stringify({
-            reportId,
-            taskId: task.id,
-            workerSessionId: context.sessionID,
-            routerSessionId: task.routerSessionId,
-            status,
-            summary
-          }),
-          idempotencyKey,
-          createdAt: now
-        });
-        const binding = getBindingById(db, task.bindingId);
-        if (binding)
-          updateBindingLastActive(db, binding.id, now);
-        const woken = inserted ? await wakeRouter(task.routerSessionId, reportText({
-          taskId: task.id,
-          workerSessionId: context.sessionID,
-          status,
-          summary
-        })) : false;
-        return result({ ok: true, reportId: row.id, taskStatus: nextStatus, duplicate: !inserted, woken });
+      name: "router-detach",
+      description: "Detach this worker session from its chat and remove the router session.",
+      execute: async ({ sessionID }) => {
+        await detachWorker(sessionID);
       }
     }
   ];
@@ -778,24 +540,14 @@ ${input.summary}`;
       schemaVersion: SCHEMA_VERSION,
       directory: ctx.location?.directory ?? null
     }),
-    bind: async (input) => bindSession({
-      chatId: String(input.chatId ?? ""),
-      sessionId: String(input.sessionId ?? ""),
-      channel: typeof input.channel === "string" ? input.channel : undefined,
-      chatTitle: typeof input.chatTitle === "string" ? input.chatTitle : undefined
-    }),
-    unbind: async (input) => unbindSession({
-      chatId: typeof input.chatId === "string" ? input.chatId : undefined,
-      bindingId: typeof input.bindingId === "string" ? input.bindingId : undefined
-    }),
+    unbind: async (input) => {
+      const binding = typeof input.bindingId === "string" ? getBindingById(db, input.bindingId) : typeof input.chatId === "string" ? getBindingByChat(db, input.chatId) : null;
+      if (!binding)
+        return { ok: false, error: "binding_not_found" };
+      await detachBinding(binding);
+      return { ok: true };
+    },
     listBindings: async () => ({ ok: true, bindings: listBindingSummaries(db) }),
-    listTasks: async (input) => ({
-      ok: true,
-      tasks: listTasks(db, {
-        bindingId: typeof input.bindingId === "string" ? input.bindingId : undefined,
-        routerSessionId: typeof input.routerSessionId === "string" ? input.routerSessionId : undefined
-      })
-    }),
     listOutbox: async (input) => ({
       ok: true,
       outbox: listOutbox(db, {
@@ -832,7 +584,12 @@ ${input.summary}`;
       } catch (error) {
         return { ok: false, error: `router_prompt_failed: ${errorOf(error)}` };
       }
-      return { ok: true, bindingId: binding.id, routerSessionId: binding.routerSessionId };
+      return {
+        ok: true,
+        bindingId: binding.id,
+        routerSessionId: binding.routerSessionId,
+        workerSessionId: binding.workerSessionId
+      };
     },
     touch: async (input) => {
       const binding = getBindingByChat(db, String(input.chatId ?? ""));
@@ -842,7 +599,13 @@ ${input.summary}`;
       return { ok: true };
     }
   };
-  return { db, roleCache, ownsDirectory, roleOf, toolDefinitions, handlers, startEventLoop };
+  return {
+    toolDefinitions,
+    commandDefinitions,
+    handlers,
+    isRouterSession,
+    startEventLoop
+  };
 };
 var src_default = {
   id: PLUGIN_ID,
@@ -851,7 +614,7 @@ var src_default = {
     await ctx.agent.transform((editor) => {
       editor.update(ROUTER_AGENT_ID, (config) => {
         config.system = ROUTER_SYSTEM_PROMPT;
-        config.description = "OpenCode Router agent: routes group-chat messages to worker sessions.";
+        config.description = "OpenCode Router agent: IM-facing layer for one attached worker session.";
         config.mode = "primary";
         config.hidden = true;
         config.request = {
@@ -863,27 +626,33 @@ var src_default = {
         config.permissions = ROUTER_PERMISSIONS;
       });
     });
+    await ctx.session.hook("context", async (event) => {
+      if (!await runtime.isRouterSession(event.sessionID)) {
+        delete event.tools[ROUTER_TOOL];
+      }
+    });
     await ctx.tool.transform((editor) => {
       for (const tool of runtime.toolDefinitions)
         editor.add(tool);
     });
     await ctx.tool.hook("execute.before", async (event) => {
-      const role = await runtime.roleOf(event.sessionID);
-      if (role === "router") {
-        if (!ROUTER_TOOL_NAMES.has(event.tool)) {
-          throw new Error(`Router session cannot execute tool "${event.tool}". Use router tools to dispatch or manage tasks.`);
+      const isRouter = await runtime.isRouterSession(event.sessionID);
+      if (isRouter) {
+        if (event.tool !== ROUTER_TOOL) {
+          throw new Error(`Router session cannot execute tool "${event.tool}". Use ${ROUTER_TOOL} to forward work to the attached worker.`);
         }
         return;
       }
-      if (event.tool === WORKER_REPORT_TOOL) {
-        if (role !== "worker")
-          throw new Error("router_report is only available in a worker session");
-        return;
-      }
-      if (event.tool.startsWith("router_")) {
-        throw new Error(`Router tool "${event.tool}" is only available in a router session.`);
+      if (event.tool === ROUTER_TOOL) {
+        throw new Error(`${ROUTER_TOOL} is only available in a router session`);
       }
     });
+    if (ctx.command?.transform) {
+      await ctx.command.transform((editor) => {
+        for (const command of runtime.commandDefinitions)
+          editor.add(command);
+      });
+    }
     if (ctx.rpc?.register) {
       await ctx.rpc.register(RPC_DEFINITION, runtime.handlers);
     }

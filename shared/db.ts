@@ -8,8 +8,6 @@ import {
   type BindingSummary,
   type OutboxRow,
   type OutboxStatus,
-  type TaskRow,
-  type TaskStatus,
 } from './types.ts';
 
 const SCHEMA_SQL = `
@@ -23,28 +21,12 @@ CREATE TABLE IF NOT EXISTS bindings (
   channel TEXT NOT NULL DEFAULT 'local',
   chat_title TEXT,
   router_session_id TEXT NOT NULL UNIQUE,
+  worker_session_id TEXT NOT NULL UNIQUE,
   directory TEXT,
-  was_archived INTEGER NOT NULL DEFAULT 0,
-  previous_permissions TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER
 );
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  binding_id TEXT NOT NULL,
-  router_session_id TEXT NOT NULL,
-  worker_session_id TEXT NOT NULL UNIQUE,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  completed_at INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS tasks_binding_id ON tasks(binding_id);
-CREATE INDEX IF NOT EXISTS tasks_router_session_id ON tasks(router_session_id);
 
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY,
@@ -73,11 +55,18 @@ export const openRouterDb = (options: { readOnly?: boolean; path?: string } = {}
   if (!options.readOnly) {
     db.exec('PRAGMA journal_mode = WAL');
     db.exec('PRAGMA foreign_keys = ON');
-    db.exec(SCHEMA_SQL);
-    const bindingColumns = db.prepare('PRAGMA table_info(bindings)').all() as unknown as Array<{ name: string }>;
-    if (!bindingColumns.some((column) => column.name === 'previous_permissions')) {
-      db.exec('ALTER TABLE bindings ADD COLUMN previous_permissions TEXT');
+    const previous = (() => {
+      try {
+        return db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
+      } catch {
+        return undefined;
+      }
+    })();
+    if (previous?.version !== undefined && previous.version !== SCHEMA_VERSION) {
+      // The v1 router-first tables (tasks, old bindings) are intentionally discarded.
+      db.exec('DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;');
     }
+    db.exec(SCHEMA_SQL);
     const row = db.prepare('SELECT version FROM schema_version LIMIT 1').get() as { version?: number } | undefined;
     if (!row) {
       db.prepare('INSERT INTO schema_version (version) VALUES (?)').run(SCHEMA_VERSION);
@@ -101,9 +90,8 @@ type BindingDbRow = {
   channel: string;
   chat_title: string | null;
   router_session_id: string;
+  worker_session_id: string;
   directory: string | null;
-  was_archived: number;
-  previous_permissions: string | null;
   created_at: number;
   updated_at: number;
   last_active_at: number | null;
@@ -115,9 +103,8 @@ const toBinding = (row: BindingDbRow): BindingRow => ({
   channel: row.channel,
   chatTitle: row.chat_title,
   routerSessionId: row.router_session_id,
+  workerSessionId: row.worker_session_id,
   directory: row.directory,
-  wasArchived: row.was_archived === 1,
-  previousPermissions: row.previous_permissions ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   lastActiveAt: row.last_active_at,
@@ -143,20 +130,24 @@ export const getBindingBySession = (db: DatabaseSync, routerSessionId: string): 
   return row ? toBinding(row) : null;
 };
 
+export const getBindingByWorkerSession = (db: DatabaseSync, workerSessionId: string): BindingRow | null => {
+  const row = db.prepare('SELECT * FROM bindings WHERE worker_session_id = ?').get(workerSessionId) as unknown as BindingDbRow | undefined;
+  return row ? toBinding(row) : null;
+};
+
 export const insertBinding = (db: DatabaseSync, binding: BindingRow): void => {
   db.prepare(`
     INSERT INTO bindings (
-      id, chat_id, channel, chat_title, router_session_id, directory, was_archived, previous_permissions, created_at, updated_at, last_active_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      id, chat_id, channel, chat_title, router_session_id, worker_session_id, directory, created_at, updated_at, last_active_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     binding.id,
     binding.chatId,
     binding.channel,
     binding.chatTitle,
     binding.routerSessionId,
+    binding.workerSessionId,
     binding.directory,
-    binding.wasArchived ? 1 : 0,
-    binding.previousPermissions,
     binding.createdAt,
     binding.updatedAt,
     binding.lastActiveAt,
@@ -175,56 +166,14 @@ export const listBindingSummaries = (db: DatabaseSync): BindingSummary[] => {
   const rows = db.prepare(`
     SELECT
       b.*,
-      (SELECT COUNT(*) FROM tasks t WHERE t.binding_id = b.id AND t.status = 'running') AS active_task_count,
       (SELECT COUNT(*) FROM outbox o WHERE o.binding_id = b.id AND o.status = 'pending') AS pending_outbox_count
     FROM bindings b
     ORDER BY b.created_at ASC
-  `).all() as unknown as Array<BindingDbRow & { active_task_count: number; pending_outbox_count: number }>;
+  `).all() as unknown as Array<BindingDbRow & { pending_outbox_count: number }>;
   return rows.map((row) => ({
     ...toBinding(row),
-    activeTaskCount: Number(row.active_task_count),
     pendingOutboxCount: Number(row.pending_outbox_count),
   }));
-};
-
-type TaskDbRow = {
-  id: string;
-  binding_id: string;
-  router_session_id: string;
-  worker_session_id: string;
-  title: string;
-  status: string;
-  created_at: number;
-  updated_at: number;
-  completed_at: number | null;
-};
-
-const toTask = (row: TaskDbRow): TaskRow => ({
-  id: row.id,
-  bindingId: row.binding_id,
-  routerSessionId: row.router_session_id,
-  workerSessionId: row.worker_session_id,
-  title: row.title,
-  status: row.status as TaskStatus,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-  completedAt: row.completed_at,
-});
-
-export const listTasks = (db: DatabaseSync, filter: { bindingId?: string; routerSessionId?: string } = {}): TaskRow[] => {
-  const clauses: string[] = [];
-  const values: string[] = [];
-  if (filter.bindingId) {
-    clauses.push('binding_id = ?');
-    values.push(filter.bindingId);
-  }
-  if (filter.routerSessionId) {
-    clauses.push('router_session_id = ?');
-    values.push(filter.routerSessionId);
-  }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at ASC`).all(...values) as unknown as TaskDbRow[];
-  return rows.map(toTask);
 };
 
 type OutboxDbRow = {
@@ -237,38 +186,6 @@ type OutboxDbRow = {
   status: string;
   created_at: number;
   delivered_at: number | null;
-};
-
-export const getTaskById = (db: DatabaseSync, id: string): TaskRow | null => {
-  const row = db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskDbRow | undefined;
-  return row ? toTask(row) : null;
-};
-
-export const getTaskByWorkerSession = (db: DatabaseSync, workerSessionId: string): TaskRow | null => {
-  const row = db.prepare('SELECT * FROM tasks WHERE worker_session_id = ?').get(workerSessionId) as unknown as TaskDbRow | undefined;
-  return row ? toTask(row) : null;
-};
-
-export const insertTask = (db: DatabaseSync, task: TaskRow): void => {
-  db.prepare(`
-    INSERT INTO tasks (id, binding_id, router_session_id, worker_session_id, title, status, created_at, updated_at, completed_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    task.id,
-    task.bindingId,
-    task.routerSessionId,
-    task.workerSessionId,
-    task.title,
-    task.status,
-    task.createdAt,
-    task.updatedAt,
-    task.completedAt,
-  );
-};
-
-export const updateTaskStatus = (db: DatabaseSync, id: string, status: TaskStatus, updatedAt: number): void => {
-  const completedAt = status === 'running' ? null : updatedAt;
-  db.prepare('UPDATE tasks SET status = ?, updated_at = ?, completed_at = ? WHERE id = ?').run(status, updatedAt, completedAt, id);
 };
 
 const toOutbox = (row: OutboxDbRow): OutboxRow => ({

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { insertBinding, insertTask, openRouterDb } from '../shared/db.ts';
+import { insertBinding, insertOutbox, openRouterDb } from '../shared/db.ts';
 import { createRouterService } from '../openchamber-extension/service/main.ts';
 import type { BindingsPayload } from '../shared/types.ts';
 
@@ -32,23 +32,20 @@ describe('router extension service', () => {
       channel: 'test',
       chatTitle: 'Test group',
       routerSessionId: 'ses_router',
+      workerSessionId: 'ses_worker',
       directory: '/tmp/project',
-      wasArchived: false,
-      previousPermissions: null,
       createdAt: 1000,
       updatedAt: 1000,
       lastActiveAt: 1000,
     });
-    insertTask(db, {
-      id: 'task_1',
+    insertOutbox(db, {
+      id: 'out_1',
       bindingId: 'bind_1',
       routerSessionId: 'ses_router',
-      workerSessionId: 'ses_worker',
-      title: 'Test task',
-      status: 'running',
+      kind: 'router_reply',
+      payload: '{}',
+      idempotencyKey: 'router_reply:msg_1',
       createdAt: 1000,
-      updatedAt: 1000,
-      completedAt: null,
     });
     db.close();
 
@@ -68,15 +65,13 @@ describe('router extension service', () => {
     expect(payload.ready).toBe(true);
     expect(payload.bindings).toHaveLength(1);
     expect(payload.bindings[0]?.routerSessionId).toBe('ses_router');
-    expect(payload.bindings[0]?.activeTaskCount).toBe(1);
+    expect(payload.bindings[0]?.workerSessionId).toBe('ses_worker');
+    expect(payload.bindings[0]?.pendingOutboxCount).toBe(1);
 
-    const tasksResponse = await fetch(`http://127.0.0.1:${port}/tasks?bindingId=bind_1`, {
+    const tasks = await fetch(`http://127.0.0.1:${port}/tasks`, {
       headers: { Authorization: 'Bearer secret' },
     });
-    expect(tasksResponse.status).toBe(200);
-    const tasksPayload = await tasksResponse.json() as { ready: boolean; tasks: Array<{ id: string }> };
-    expect(tasksPayload.ready).toBe(true);
-    expect(tasksPayload.tasks[0]?.id).toBe('task_1');
+    expect(tasks.status).toBe(404);
 
     process.env.OPENCODE_ROUTER_DB = join(tempDb(), 'missing.db');
     const missing = await fetch(`http://127.0.0.1:${port}/bindings`, {

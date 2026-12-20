@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
-var SCHEMA_VERSION = 1;
+var SCHEMA_VERSION = 2;
 
 // shared/db.ts
 var SCHEMA_SQL = `
@@ -24,28 +24,12 @@ CREATE TABLE IF NOT EXISTS bindings (
   channel TEXT NOT NULL DEFAULT 'local',
   chat_title TEXT,
   router_session_id TEXT NOT NULL UNIQUE,
+  worker_session_id TEXT NOT NULL UNIQUE,
   directory TEXT,
-  was_archived INTEGER NOT NULL DEFAULT 0,
-  previous_permissions TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   last_active_at INTEGER
 );
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  binding_id TEXT NOT NULL,
-  router_session_id TEXT NOT NULL,
-  worker_session_id TEXT NOT NULL UNIQUE,
-  title TEXT NOT NULL,
-  status TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  completed_at INTEGER
-);
-
-CREATE INDEX IF NOT EXISTS tasks_binding_id ON tasks(binding_id);
-CREATE INDEX IF NOT EXISTS tasks_router_session_id ON tasks(router_session_id);
 
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY,
@@ -72,11 +56,17 @@ var openRouterDb = (options = {}) => {
   if (!options.readOnly) {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA foreign_keys = ON");
-    db.exec(SCHEMA_SQL);
-    const bindingColumns = db.prepare("PRAGMA table_info(bindings)").all();
-    if (!bindingColumns.some((column) => column.name === "previous_permissions")) {
-      db.exec("ALTER TABLE bindings ADD COLUMN previous_permissions TEXT");
+    const previous = (() => {
+      try {
+        return db.prepare("SELECT version FROM schema_version LIMIT 1").get();
+      } catch {
+        return;
+      }
+    })();
+    if (previous?.version !== undefined && previous.version !== SCHEMA_VERSION) {
+      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
     }
+    db.exec(SCHEMA_SQL);
     const row = db.prepare("SELECT version FROM schema_version LIMIT 1").get();
     if (!row) {
       db.prepare("INSERT INTO schema_version (version) VALUES (?)").run(SCHEMA_VERSION);
@@ -98,9 +88,8 @@ var toBinding = (row) => ({
   channel: row.channel,
   chatTitle: row.chat_title,
   routerSessionId: row.router_session_id,
+  workerSessionId: row.worker_session_id,
   directory: row.directory,
-  wasArchived: row.was_archived === 1,
-  previousPermissions: row.previous_permissions ?? null,
   createdAt: row.created_at,
   updatedAt: row.updated_at,
   lastActiveAt: row.last_active_at
@@ -109,42 +98,14 @@ var listBindingSummaries = (db) => {
   const rows = db.prepare(`
     SELECT
       b.*,
-      (SELECT COUNT(*) FROM tasks t WHERE t.binding_id = b.id AND t.status = 'running') AS active_task_count,
       (SELECT COUNT(*) FROM outbox o WHERE o.binding_id = b.id AND o.status = 'pending') AS pending_outbox_count
     FROM bindings b
     ORDER BY b.created_at ASC
   `).all();
   return rows.map((row) => ({
     ...toBinding(row),
-    activeTaskCount: Number(row.active_task_count),
     pendingOutboxCount: Number(row.pending_outbox_count)
   }));
-};
-var toTask = (row) => ({
-  id: row.id,
-  bindingId: row.binding_id,
-  routerSessionId: row.router_session_id,
-  workerSessionId: row.worker_session_id,
-  title: row.title,
-  status: row.status,
-  createdAt: row.created_at,
-  updatedAt: row.updated_at,
-  completedAt: row.completed_at
-});
-var listTasks = (db, filter = {}) => {
-  const clauses = [];
-  const values = [];
-  if (filter.bindingId) {
-    clauses.push("binding_id = ?");
-    values.push(filter.bindingId);
-  }
-  if (filter.routerSessionId) {
-    clauses.push("router_session_id = ?");
-    values.push(filter.routerSessionId);
-  }
-  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = db.prepare(`SELECT * FROM tasks ${where} ORDER BY created_at ASC`).all(...values);
-  return rows.map(toTask);
 };
 
 // openchamber-extension/service/main.ts
@@ -208,25 +169,6 @@ var buildBindingsPayload = () => withReadDb((db, reason) => {
     bindings: listBindingSummaries(db)
   };
 });
-var buildTasksPayload = (query) => withReadDb((db, reason) => {
-  const observedAt = new Date().toISOString();
-  const schema = schemaInfo(db);
-  if (!db) {
-    return { observedAt, ready: false, reason: reason ?? "database-unavailable", schema, tasks: [] };
-  }
-  if (!schema.compatible) {
-    return {
-      observedAt,
-      ready: false,
-      reason: `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
-      schema,
-      tasks: []
-    };
-  }
-  const bindingId = query.get("bindingId") || undefined;
-  const routerSessionId = query.get("routerSessionId") || undefined;
-  return { observedAt, ready: true, schema, tasks: listTasks(db, { bindingId, routerSessionId }) };
-});
 var createRouterService = (token) => {
   if (!token)
     throw new Error("service token is required");
@@ -261,10 +203,6 @@ var createRouterService = (token) => {
       }
       if (url.pathname === "/bindings") {
         send(json(200, buildBindingsPayload()));
-        return;
-      }
-      if (url.pathname === "/tasks") {
-        send(json(200, buildTasksPayload(url.searchParams)));
         return;
       }
       send(json(404, { error: "not-found" }));
@@ -303,6 +241,5 @@ if (isEntry) {
 }
 export {
   buildBindingsPayload,
-  buildTasksPayload,
   createRouterService
 };

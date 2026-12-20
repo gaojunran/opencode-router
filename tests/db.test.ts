@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,18 +7,14 @@ import {
   ackOutbox,
   deleteBinding,
   getBindingByChat,
+  getBindingByWorkerSession,
   getOutboxByKey,
-  getTaskById,
-  getTaskByWorkerSession,
   insertBinding,
   insertOutbox,
-  insertTask,
   listBindingSummaries,
   listOutbox,
-  listTasks,
   openRouterDb,
   readSchemaVersion,
-  updateTaskStatus,
 } from '../shared/db.ts';
 import { readRouterMetadata, withRouterMetadata, withoutRouterMetadata } from '../shared/metadata.ts';
 import { SCHEMA_VERSION, type BindingRow } from '../shared/types.ts';
@@ -33,56 +30,45 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const binding = (id: string, chatId: string, routerSessionId: string): BindingRow => ({
+const binding = (id: string, chatId: string, routerSessionId: string, workerSessionId: string): BindingRow => ({
   id,
   chatId,
   channel: 'test',
   chatTitle: 'Test group',
   routerSessionId,
+  workerSessionId,
   directory: '/tmp/project',
-  wasArchived: false,
-  previousPermissions: null,
   createdAt: 1000,
   updatedAt: 1000,
   lastActiveAt: 1000,
 });
 
 describe('router database', () => {
-  test('creates schema and persists bindings', () => {
+  test('creates schema and persists bindings and outbox', () => {
     const db = openRouterDb({ path: tempDb() });
     expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
 
-    insertBinding(db, binding('bind_1', 'chat:1', 'ses_1'));
-    expect(getBindingByChat(db, 'chat:1')?.routerSessionId).toBe('ses_1');
+    insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
+    expect(getBindingByChat(db, 'chat:1')?.routerSessionId).toBe('ses_router');
+    expect(getBindingByWorkerSession(db, 'ses_worker')?.chatId).toBe('chat:1');
 
-    insertTask(db, {
-      id: 'task_1',
-      bindingId: 'bind_1',
-      routerSessionId: 'ses_1',
-      workerSessionId: 'ses_w1',
-      title: 'Fix bug',
-      status: 'running',
-      createdAt: 1000,
-      updatedAt: 1000,
-      completedAt: null,
-    });
     const firstOutbox = insertOutbox(db, {
       id: 'out_1',
       bindingId: 'bind_1',
-      routerSessionId: 'ses_1',
+      routerSessionId: 'ses_router',
       kind: 'router_reply',
       payload: '{}',
-      idempotencyKey: 'key_1',
+      idempotencyKey: 'router_reply:msg_1',
       createdAt: 1000,
     });
     expect(firstOutbox.inserted).toBe(true);
     const duplicateOutbox = insertOutbox(db, {
       id: 'out_2',
       bindingId: 'bind_1',
-      routerSessionId: 'ses_1',
+      routerSessionId: 'ses_router',
       kind: 'router_reply',
       payload: '{}',
-      idempotencyKey: 'key_1',
+      idempotencyKey: 'router_reply:msg_1',
       createdAt: 1001,
     });
     expect(duplicateOutbox.inserted).toBe(false);
@@ -90,17 +76,10 @@ describe('router database', () => {
 
     const summaries = listBindingSummaries(db);
     expect(summaries).toHaveLength(1);
-    expect(summaries[0]?.activeTaskCount).toBe(1);
     expect(summaries[0]?.pendingOutboxCount).toBe(1);
+    expect(summaries[0]?.workerSessionId).toBe('ses_worker');
 
-    expect(listTasks(db, { bindingId: 'bind_1' })[0]?.workerSessionId).toBe('ses_w1');
-    expect(getTaskById(db, 'task_1')?.status).toBe('running');
-    expect(getTaskByWorkerSession(db, 'ses_w1')?.id).toBe('task_1');
-    updateTaskStatus(db, 'task_1', 'completed', 2000);
-    expect(getTaskById(db, 'task_1')?.completedAt).toBe(2000);
-    expect(listBindingSummaries(db)[0]?.activeTaskCount).toBe(0);
-
-    expect(getOutboxByKey(db, 'key_1')?.status).toBe('pending');
+    expect(getOutboxByKey(db, 'router_reply:msg_1')?.status).toBe('pending');
     expect(ackOutbox(db, 'out_1', 3000)).toBe(true);
     expect(ackOutbox(db, 'out_1', 3001)).toBe(false);
     expect(listOutbox(db, { status: 'pending' })).toEqual([]);
@@ -108,6 +87,29 @@ describe('router database', () => {
 
     deleteBinding(db, 'bind_1');
     expect(getBindingByChat(db, 'chat:1')).toBeNull();
+    expect(listBindingSummaries(db)).toEqual([]);
+    db.close();
+  });
+});
+
+describe('schema migration', () => {
+  test('drops the removed router-first tables and upgrades to schema version 2', () => {
+    const path = tempDb();
+    const legacy = new DatabaseSync(path);
+    legacy.exec(`
+      CREATE TABLE schema_version (version INTEGER NOT NULL);
+      INSERT INTO schema_version (version) VALUES (1);
+      CREATE TABLE bindings (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL UNIQUE, router_session_id TEXT NOT NULL UNIQUE);
+      CREATE TABLE tasks (id TEXT PRIMARY KEY);
+      CREATE TABLE outbox (id TEXT PRIMARY KEY);
+    `);
+    legacy.close();
+
+    const db = openRouterDb({ path });
+    expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
+    expect(listBindingSummaries(db)).toEqual([]);
+    const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>;
+    expect(tables.map((table) => table.name)).toEqual(['bindings', 'outbox', 'schema_version']);
     db.close();
   });
 });
@@ -124,5 +126,6 @@ describe('router metadata', () => {
     expect(without).toEqual(original);
     expect(readRouterMetadata(without)).toBeNull();
     expect(readRouterMetadata({ agentRouter: { version: 2, role: 'router' } })).toBeNull();
+    expect(readRouterMetadata({ agentRouter: { version: 1, role: 'worker' } })).toBeNull();
   });
 });

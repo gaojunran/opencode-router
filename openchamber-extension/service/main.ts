@@ -4,12 +4,11 @@ import http from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   listBindingSummaries,
-  listTasks,
   openRouterDb,
   readSchemaVersion,
   resolveRouterDbPath,
 } from '../../shared/db.ts';
-import { SCHEMA_VERSION, type BindingsPayload, type TasksPayload } from '../../shared/types.ts';
+import { SCHEMA_VERSION, type BindingsPayload } from '../../shared/types.ts';
 
 const MAX_URL_LENGTH = 4096;
 
@@ -81,26 +80,6 @@ export const buildBindingsPayload = (): BindingsPayload => withReadDb((db, reaso
   };
 });
 
-export const buildTasksPayload = (query: URLSearchParams): TasksPayload => withReadDb((db, reason) => {
-  const observedAt = new Date().toISOString();
-  const schema = schemaInfo(db);
-  if (!db) {
-    return { observedAt, ready: false, reason: reason ?? 'database-unavailable', schema, tasks: [] };
-  }
-  if (!schema.compatible) {
-    return {
-      observedAt,
-      ready: false,
-      reason: `schema-drift-${schema.dbVersion}-vs-${schema.supportedVersion}`,
-      schema,
-      tasks: [],
-    };
-  }
-  const bindingId = query.get('bindingId') || undefined;
-  const routerSessionId = query.get('routerSessionId') || undefined;
-  return { observedAt, ready: true, schema, tasks: listTasks(db, { bindingId, routerSessionId }) };
-});
-
 export const createRouterService = (token: string): http.Server => {
   if (!token) throw new Error('service token is required');
   return http.createServer((request, response) => {
@@ -137,10 +116,6 @@ export const createRouterService = (token: string): http.Server => {
         send(json(200, buildBindingsPayload()));
         return;
       }
-      if (url.pathname === '/tasks') {
-        send(json(200, buildTasksPayload(url.searchParams)));
-        return;
-      }
       send(json(404, { error: 'not-found' }));
     } catch (error) {
       send(json(500, { error: 'internal', reason: reasonOf(error) }));
@@ -174,4 +149,4 @@ if (isEntry) {
     process.stderr.write(`opencode-router service failed: ${reasonOf(error)}\n`);
     process.exitCode = 1;
   }
-}
+};
