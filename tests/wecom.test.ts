@@ -83,8 +83,10 @@ describe('wecom adapter', () => {
     const sentMarkdown: Array<{ chatId: string; content: string }> = [];
     const sentFiles: Array<{ chatId: string; path: string; filename?: string }> = [];
     const inboundCalls: Array<{ chatId: string; text: string; messageId?: string }> = [];
+    const commandCalls: Array<{ chatId: string; text: string; messageId?: string }> = [];
     const acked: string[] = [];
     let outboxRows: Array<Record<string, any>> = [];
+    let commandReply = 'ok';
     let sendMarkdownError: Error | null = null;
     let sendFileError: Error | null = null;
     const client: WecomClientLike = {
@@ -110,6 +112,10 @@ describe('wecom adapter', () => {
         acked.push(id);
         return { ok: true, changed: true };
       },
+      handleCommand: async (input) => {
+        commandCalls.push(input);
+        return { ok: true, reply: commandReply };
+      },
     };
     return {
       client,
@@ -117,8 +123,10 @@ describe('wecom adapter', () => {
       sentMarkdown,
       sentFiles,
       inboundCalls,
+      commandCalls,
       acked,
       setOutboxRows: (rows: Array<Record<string, any>>) => { outboxRows = rows; },
+      setCommandReply: (reply: string) => { commandReply = reply; },
       setSendMarkdownError: (error: Error | null) => { sendMarkdownError = error; },
       setSendFileError: (error: Error | null) => { sendFileError = error; },
     };
@@ -147,6 +155,47 @@ describe('wecom adapter', () => {
         text: '[引用消息]\nquoted\n\nhello',
         messageId: 'm1',
       }]);
+    } finally {
+      adapter.stop();
+    }
+  });
+
+  test('routes slash commands to handleCommand and sends markdown reply without forwarding to router', async () => {
+    const fake = createFakes();
+    fake.setCommandReply('已绑定当前会话');
+    const adapter = createWecomAdapter({ client: fake.client, rpc: fake.rpc, logger: silentLogger, pollIntervalMs: 100_000 });
+    adapter.start();
+    try {
+      await adapter.handleFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_cmd' },
+        body: {
+          msgid: 'm_cmd',
+          chatid: 'chat:1',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: '/attach ses_worker_1' },
+        },
+      });
+      expect(fake.commandCalls).toEqual([{ chatId: 'chat:1', text: '/attach ses_worker_1', messageId: 'm_cmd' }]);
+      expect(fake.inboundCalls).toEqual([]);
+      expect(fake.sentMarkdown).toEqual([{ chatId: 'chat:1', content: '已绑定当前会话' }]);
+
+      await adapter.handleFrame({
+        cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_normal' },
+        body: {
+          msgid: 'm_normal',
+          chatid: 'chat:1',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: '普通消息 /attach 不算命令' },
+        },
+      });
+      expect(fake.commandCalls).toHaveLength(1);
+      expect(fake.inboundCalls).toHaveLength(1);
     } finally {
       adapter.stop();
     }

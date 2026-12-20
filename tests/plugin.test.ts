@@ -547,6 +547,54 @@ describe('plugin runtime: RPC and hooks', () => {
   });
 });
 
+describe('plugin runtime: chat slash commands', () => {
+  test('supports /attach, /status, /detach, /help and validates errors', async () => {
+    const mock = createMock();
+    const runtime = createRouterRuntime(mock.ctx);
+    const run = (text: string) => runtime.handlers.handleCommand({ chatId: 'chat:cmd', text }) as Promise<{ ok: boolean; reply?: string; error?: string }>;
+
+    const help = await run('/help');
+    expect(help.ok).toBe(true);
+    expect(help.reply).toContain('/attach ses_xxx');
+
+    const unbound = await run('/status');
+    expect(unbound.reply).toContain('未绑定');
+
+    const usage = await run('/attach');
+    expect(usage.ok).toBe(false);
+    expect(usage.reply).toContain('/attach ses_xxx');
+
+    const missing = await run('/attach ses_missing');
+    expect(missing.ok).toBe(false);
+    expect(missing.reply).toContain('绑定失败');
+
+    const attached = await run('/attach ses_worker');
+    expect(attached.ok).toBe(true);
+    expect(attached.reply).toContain('ses_worker');
+    const binding = getBindingByChat(openRouterDb(), 'chat:cmd')!;
+    expect(binding.channel).toBe('wecom');
+    expect(binding.workerSessionId).toBe('ses_worker');
+
+    const duplicate = await run('/attach ses_worker');
+    expect(duplicate.ok).toBe(false);
+    expect(duplicate.error).toBe('chat_already_bound');
+
+    const status = await run('/status');
+    expect(status.ok).toBe(true);
+    expect(status.reply).toContain(binding.workerSessionId);
+    expect(status.reply).toContain(binding.routerSessionId);
+
+    const detached = await run('/detach');
+    expect(detached.ok).toBe(true);
+    expect(getBindingByChat(openRouterDb(), 'chat:cmd')).toBeNull();
+    expect(await mock.ctx.session.get({ sessionID: 'ses_worker' })).toMatchObject({ id: 'ses_worker' });
+
+    const detachAgain = await run('/detach');
+    expect(detachAgain.ok).toBe(false);
+    expect(detachAgain.error).toBe('chat_not_bound');
+  });
+});
+
 describe('plugin setup embeds the WeCom adapter', () => {
   test('starts from config file, survives plugin cleanup/location eviction, reuses one connection across instances, and sends markdown', async () => {
     const frames: Array<Record<string, any>> = [];

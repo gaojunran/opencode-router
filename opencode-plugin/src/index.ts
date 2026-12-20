@@ -32,6 +32,10 @@ import {
 } from '../../shared/types.ts';
 import {
   createWecomAdapter,
+  type AckOutboxResult,
+  type CommandResult,
+  type DrainOutboxResult,
+  type InboundResult,
   type RouterRpc,
 } from '../../channels/wecom/src/adapter.ts';
 import { loadWecomConfig } from '../../channels/wecom/src/config.ts';
@@ -73,12 +77,13 @@ const WECOM_RUNTIME_SYMBOL = Symbol.for('opencode-router.wecom');
 type EmbeddedWecomState = {
   adapter: ReturnType<typeof createWecomAdapter> | null;
   ctx: PluginContext | null;
+  runtime: ReturnType<typeof createRouterRuntime> | null;
 };
 
 const wecomState = (): EmbeddedWecomState => {
   const host = globalThis as typeof globalThis & { [WECOM_RUNTIME_SYMBOL]?: EmbeddedWecomState };
   if (!host[WECOM_RUNTIME_SYMBOL]) {
-    host[WECOM_RUNTIME_SYMBOL] = { adapter: null, ctx: null };
+    host[WECOM_RUNTIME_SYMBOL] = { adapter: null, ctx: null, runtime: null };
   }
   return host[WECOM_RUNTIME_SYMBOL];
 };
@@ -88,6 +93,7 @@ export const stopEmbeddedWecomForTests = (): void => {
   state.adapter?.stop();
   state.adapter = null;
   state.ctx = null;
+  state.runtime = null;
 };
 
 const getDb = (): DatabaseSync => {
@@ -277,6 +283,16 @@ const RPC_DEFINITION = {
         ['ok'],
       ),
     },
+    handleCommand: {
+      input: jsonObject(
+        { chatId: { type: 'string' }, text: { type: 'string' }, messageId: { type: 'string' } },
+        ['chatId', 'text'],
+      ),
+      output: jsonObject(
+        { ok: { type: 'boolean' }, reply: { type: 'string' }, error: { type: 'string' } },
+        ['ok'],
+      ),
+    },
     touch: {
       input: jsonObject({ chatId: { type: 'string' } }, ['chatId']),
       output: jsonObject({ ok: { type: 'boolean' }, error: { type: 'string' } }, ['ok']),
@@ -407,7 +423,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
     roleCache.delete(sessionID);
   };
 
-  const attachWorkerToChat = async (workerSessionID: string, rawChat: string): Promise<BindingRow> => {
+  const attachWorkerToChat = async (workerSessionID: string, rawChat: string, channel = 'local'): Promise<BindingRow> => {
     const chatId = rawChat.trim();
     if (!chatId) throw new Error('usage: /router-attach <chatId-or-name>');
     if (await isRouterSession(workerSessionID)) throw new Error('cannot attach from a router session');
@@ -455,7 +471,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
     const binding: BindingRow = {
       id: bindingId,
       chatId,
-      channel: 'local',
+      channel,
       chatTitle: chatId,
       routerSessionId: router.id,
       workerSessionId: workerSessionID,
@@ -945,6 +961,74 @@ export const createRouterRuntime = (ctx: PluginContext) => {
         workerSessionId: binding.workerSessionId,
       };
     },
+    handleCommand: async (input) => {
+      const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
+      const text = typeof input.text === 'string' ? input.text.trim() : '';
+      if (!chatId || !text) return { ok: false, error: 'chatId and text are required', reply: '命令格式错误。' };
+      const [rawCommand, ...args] = text.split(/\s+/);
+      const command = (rawCommand ?? '').toLowerCase();
+      if (command === '/help') {
+        return {
+          ok: true,
+          reply: [
+            '**Router 命令**',
+            '- `/attach ses_xxx` 绑定当前会话到一个 OpenCode session',
+            '- `/detach` 解除当前会话绑定（保留 worker session）',
+            '- `/status` 查看当前绑定状态',
+            '- `/help` 显示本帮助',
+          ].join('\n'),
+        };
+      }
+      if (command === '/attach') {
+        const sessionID = args.join(' ').trim();
+        if (!sessionID) return { ok: false, error: 'usage: /attach <sessionId>', reply: '用法：`/attach ses_xxx`' };
+        const existing = getBindingByChat(db, chatId);
+        if (existing) {
+          return {
+            ok: false,
+            error: 'chat_already_bound',
+            reply: `当前会话已绑定到 worker session ${existing.workerSessionId}，先发送 /detach 解绑。`,
+          };
+        }
+        try {
+          const binding = await attachWorkerToChat(sessionID, chatId, 'wecom');
+          return {
+            ok: true,
+            reply: `已绑定当前会话到 worker session ${binding.workerSessionId}（router session: ${binding.routerSessionId}）。`,
+          };
+        } catch (error) {
+          return { ok: false, error: errorOf(error), reply: `绑定失败：${errorOf(error)}` };
+        }
+      }
+      if (command === '/detach') {
+        const binding = getBindingByChat(db, chatId);
+        if (!binding) return { ok: false, error: 'chat_not_bound', reply: '当前会话还没有绑定任何 worker session。' };
+        try {
+          await detachBinding(binding);
+          return { ok: true, reply: `已解除绑定，worker session ${binding.workerSessionId} 保留。` };
+        } catch (error) {
+          return { ok: false, error: errorOf(error), reply: `解绑失败：${errorOf(error)}` };
+        }
+      }
+      if (command === '/status') {
+        const binding = getBindingByChat(db, chatId);
+        if (!binding) {
+          return { ok: true, reply: '当前会话未绑定。发送 /attach ses_xxx 绑定一个 OpenCode session。' };
+        }
+        const pendingOutboxCount = listBindingSummaries(db).find((item) => item.id === binding.id)?.pendingOutboxCount ?? 0;
+        return {
+          ok: true,
+          reply: [
+            '**当前会话绑定**',
+            `- worker session: ${binding.workerSessionId}`,
+            `- router session: ${binding.routerSessionId}`,
+            `- 目录: ${binding.directory ?? '未知'}`,
+            `- 待发送消息: ${pendingOutboxCount}`,
+          ].join('\n'),
+        };
+      }
+      return { ok: false, error: 'unknown_command', reply: '未知命令，发送 /help 查看可用命令。' };
+    },
     touch: async (input) => {
       const binding = getBindingByChat(db, String(input.chatId ?? '').trim());
       if (!binding) return { ok: false, error: 'binding_not_found' };
@@ -966,40 +1050,24 @@ export const createRouterRuntime = (ctx: PluginContext) => {
 
 const createEmbeddedWecomRpc = (): RouterRpc => ({
   inboundMessage: async (input) => {
-    const chatId = typeof input.chatId === 'string' ? input.chatId.trim() : '';
-    const text = typeof input.text === 'string' ? input.text.trim() : '';
-    const messageId = typeof input.messageId === 'string' && input.messageId.trim() ? input.messageId.trim() : undefined;
-    if (!chatId || !text) return { ok: false, error: 'chatId and text are required' };
-    const ctx = wecomState().ctx;
-    if (!ctx) return { ok: false, error: 'plugin_not_ready' };
-    const db = getDb();
-    const binding = getBindingByChat(db, chatId);
-    if (!binding) return { ok: false, error: 'chat_not_bound' };
-    updateBindingLastActive(db, binding.id, Date.now());
-    try {
-      await ctx.session.prompt({
-        sessionID: binding.routerSessionId,
-        text,
-        ...(messageId ? { id: deterministicMessageId('im', messageId) } : {}),
-      });
-    } catch (error) {
-      return { ok: false, error: `router_prompt_failed: ${errorOf(error)}` };
-    }
-    return {
-      ok: true,
-      bindingId: binding.id,
-      routerSessionId: binding.routerSessionId,
-      workerSessionId: binding.workerSessionId,
-    };
+    const runtime = wecomState().runtime;
+    if (!runtime) return { ok: false, error: 'plugin_not_ready' } as InboundResult;
+    return await runtime.handlers.inboundMessage(input as unknown as Record<string, unknown>) as InboundResult;
   },
   drainOutbox: async (input = {}) => {
-    const limit = typeof input.limit === 'number' && Number.isFinite(input.limit) && input.limit > 0 ? Math.floor(input.limit) : 100;
-    return { ok: true, outbox: drainOutboxRows(getDb(), limit, input.ack === true) };
+    const runtime = wecomState().runtime;
+    if (!runtime) return { ok: false, outbox: [] } as DrainOutboxResult;
+    return await runtime.handlers.drainOutbox(input as unknown as Record<string, unknown>) as DrainOutboxResult;
   },
   ackOutbox: async (input) => {
-    const id = typeof input.id === 'string' ? input.id.trim() : '';
-    if (!id) return { ok: false, error: 'id is required' };
-    return { ok: true, changed: ackOutbox(getDb(), id, Date.now()) };
+    const runtime = wecomState().runtime;
+    if (!runtime) return { ok: false, error: 'plugin_not_ready' } as AckOutboxResult;
+    return await runtime.handlers.ackOutbox(input as unknown as Record<string, unknown>) as AckOutboxResult;
+  },
+  handleCommand: async (input) => {
+    const runtime = wecomState().runtime;
+    if (!runtime) return { ok: false, error: 'plugin_not_ready', reply: 'Router 插件尚未就绪，请稍后重试。' } as CommandResult;
+    return await runtime.handlers.handleCommand(input as unknown as Record<string, unknown>) as CommandResult;
   },
 });
 
@@ -1009,9 +1077,10 @@ const createEmbeddedWecomRpc = (): RouterRpc => ({
  * multiple locations can load this plugin, so the adapter is a process-wide
  * singleton whose RPC always uses the latest live plugin context.
  */
-const startEmbeddedWecom = (ctx: PluginContext): void => {
+const startEmbeddedWecom = (ctx: PluginContext, runtime: ReturnType<typeof createRouterRuntime>): void => {
   const state = wecomState();
   state.ctx = ctx;
+  state.runtime = runtime;
   if (state.adapter) return;
   try {
     const wecomConfig = loadWecomConfig();
@@ -1096,7 +1165,7 @@ export default {
 
     const controller = runtime.startEventLoop();
     void runtime.flushPendingWakes();
-    startEmbeddedWecom(ctx);
+    startEmbeddedWecom(ctx, runtime);
 
     return () => {
       controller.abort();

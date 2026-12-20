@@ -21,10 +21,24 @@ export type AckOutboxResult = {
   error?: string;
 };
 
+export type CommandResult = {
+  ok: boolean;
+  reply?: string;
+  error?: string;
+};
+
 export type RouterRpc = {
   inboundMessage(input: { chatId: string; text: string; messageId?: string }): Promise<InboundResult>;
   drainOutbox(input?: { limit?: number; ack?: boolean }): Promise<DrainOutboxResult>;
   ackOutbox(input: { id: string }): Promise<AckOutboxResult>;
+  handleCommand(input: { chatId: string; text: string; messageId?: string }): Promise<CommandResult>;
+};
+
+const CHAT_COMMANDS = new Set(['/attach', '/detach', '/status', '/help']);
+
+export const isChatCommand = (text: string): boolean => {
+  const first = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
+  return CHAT_COMMANDS.has(first);
 };
 
 export type WecomClientLike = {
@@ -214,6 +228,26 @@ export const createWecomAdapter = (options: {
       return;
     }
     logger.info(`message chat=${inbound.chatId} type=${inbound.msgtype} msgid=${inbound.messageId} from=${inbound.from ?? 'unknown'}`);
+    if (isChatCommand(inbound.text)) {
+      try {
+        const result = await rpc.handleCommand({
+          chatId: inbound.chatId,
+          text: inbound.text,
+          messageId: inbound.messageId,
+        });
+        const reply = result.reply?.trim() || (result.ok ? '' : `命令执行失败：${result.error ?? 'unknown error'}`);
+        if (reply) {
+          try {
+            await client.sendMarkdown(inbound.chatId, reply);
+          } catch (error) {
+            logger.error(`failed to send command reply: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      } catch (error) {
+        logger.error(`failed to handle chat command: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
     try {
       const result = await rpc.inboundMessage({
         chatId: inbound.chatId,

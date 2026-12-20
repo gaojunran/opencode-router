@@ -119,7 +119,7 @@ bun test tests
 
 ### 5. 企业微信适配器（内嵌在插件中）
 
-适配器源码位于 `channels/wecom`，但**随 OpenCode 插件一起打包并在插件 `setup` 时自动启动**，不需要单独进程，也不需要配置 OpenCode server 地址、密码或端口。适配器直接调用插件 runtime 的 handlers（`inboundMessage` / `drainOutbox` / `ackOutbox`），不经过 HTTP RPC。
+适配器源码位于 `channels/wecom`，但**随 OpenCode 插件一起打包并在插件 `setup` 时自动启动**，不需要单独进程，也不需要配置 OpenCode server 地址、密码或端口。适配器直接调用插件 runtime 的 handlers（`inboundMessage` / `handleCommand` / `drainOutbox` / `ackOutbox`），不经过 HTTP RPC。
 
 使用企业微信智能机器人 **API 模式 + 长连接（WebSocket）**，不需要公网回调地址。
 
@@ -140,12 +140,21 @@ bun test tests
 适配器职责：
 
 - 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
-- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；将消息文本（含引用内容）直接交给插件 runtime 的 `inboundMessage`；`msgid` 作为幂等 `messageId`；
+- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；以 `/attach`、`/detach`、`/status`、`/help` 开头的消息交给插件 runtime 的 `handleCommand`，直接以 Markdown 回复；其他消息文本（含引用内容）交给 `inboundMessage`；`msgid` 作为幂等 `messageId`；
 - 读取消息类型：文本、图文混排（文本 + 图片占位）、语音转文字、图片/文件/视频占位；引用支持 `text` / `mixed` / `voice` / `image` / `file` / `video`；
 - 轮询插件 runtime 的 `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
 - 失败处理：网络/上传等临时错误不 ack，下次轮询重试；文件不存在/为空/超限等永久错误发送错误提示后 ack。
 
-使用流程：先在 OpenCode 中打开一个 worker session，执行 `/router-attach <企微chatid>`；之后在该群/单聊中给机器人发消息即可。群聊的 `chatid` 可在插件日志中看到（`[opencode-router:wecom] message chat=...`）。
+双向绑定：
+
+- **OpenCode 侧**：在 worker session 中执行 `/router-attach <企微chatid>`；
+- **企微侧**：在群聊/单聊中发送 `/attach <sessionId>`（例如 `/attach ses_xxx`），插件会为这个 worker session 创建隐藏归档的 router session 并建立同样的绑定；
+- 企微侧还支持：
+  - `/detach`：解除当前会话绑定，删除 router session，保留 worker session；
+  - `/status`：查看当前绑定的 worker session、router session、目录和待发送 outbox 数量；
+  - `/help`：显示命令帮助。
+
+企微侧斜杠命令不会进入 router 模型，而是由适配器识别后直接调用插件 runtime 处理并回复 Markdown。群聊的 `chatid` 可在插件日志中看到（`[opencode-router:wecom] message chat=...`）。
 
 ## RPC 接口
 
@@ -155,6 +164,7 @@ bun test tests
 | --- | --- | --- |
 | `health` | `{}` | 返回插件版本、数据库路径、schema 版本、当前目录 |
 | `inboundMessage` | `{ chatId, text, messageId? }` | 群消息进入绑定的 router session；`messageId` 会转换为确定性的 `msg_im_<hash>` 传给 `session.prompt`，重试同一 `messageId` 不会重复入队 |
+| `handleCommand` | `{ chatId, text, messageId? }` | 处理企微侧斜杠命令 `/attach` / `/detach` / `/status` / `/help`，返回 `{ ok, reply?, error? }` |
 | `touch` | `{ chatId }` | 更新绑定最近活跃时间 |
 | `listBindings` | `{}` | 列出绑定及 pending outbox 数量 |
 | `unbind` | `{ bindingId? , chatId? }` | 解除绑定并移除 router session；优先 `bindingId`，否则使用 `chatId` |
@@ -262,4 +272,4 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 - `docs/phase2-verification.md`：早期 router-first 模式验证（该模式已删除，仅作历史记录）
 - `docs/phase3-verification.md`：worker-first 模式实机验证
 
-当前测试：`bun test tests` 共 31 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发和 outbox Markdown 投递。
+当前测试：`bun test tests` 共 33 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox、企微侧斜杠命令）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发、斜杠命令路由和 outbox Markdown 投递。
