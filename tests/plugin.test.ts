@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import plugin, { createRouterRuntime, type PluginContext } from '../opencode-plugin/src/index.ts';
@@ -201,6 +201,7 @@ describe('plugin runtime: attach and detach', () => {
     expect(mock.state.created[0]?.permissions).toEqual([
       { action: '*', resource: '*', effect: 'deny' },
       { action: 'router_forward_to_worker', resource: '*', effect: 'allow' },
+      { action: 'router_send_file', resource: '*', effect: 'allow' },
     ]);
     expect(mock.state.updated).toContainEqual({ sessionID: binding.routerSessionId, archived: true });
     expect(mock.state.sessions.get('ses_worker')?.metadata).toBeUndefined();
@@ -415,6 +416,32 @@ describe('plugin runtime: events and communication', () => {
     expect(delivered?.sessionID).toBe(binding.routerSessionId);
   });
 
+  test('router_send_file queues files inside the worker directory and rejects outside paths', async () => {
+    const mock = createMock();
+    const projectDir = mkdtempSync(join(tmpdir(), 'opencode-router-file-test-'));
+    dirs.push(projectDir);
+    mock.state.sessions.get('ses_worker')!.location = { directory: projectDir };
+    writeFileSync(join(projectDir, 'report.md'), '# report\nhello');
+    const runtime = createRouterRuntime(mock.ctx);
+    const binding = await attach(runtime);
+    const tool = runtime.toolDefinitions.find((item) => item.name === 'router_send_file');
+    if (!tool) throw new Error('missing router_send_file');
+
+    const queued = await tool.execute({ path: 'report.md', filename: 'report.md' }, { sessionID: binding.routerSessionId, agent: 'router' });
+    expect(queued.content).toContain('"queued": true');
+    const outbox = listOutbox(openRouterDb());
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]?.kind).toBe('file');
+    expect(JSON.parse(outbox[0]!.payload)).toMatchObject({
+      chatId: 'chat:1',
+      path: join(projectDir, 'report.md'),
+      filename: 'report.md',
+      size: 14,
+    });
+    await expect(tool.execute({ path: '../outside.md' }, { sessionID: binding.routerSessionId, agent: 'router' })).rejects.toThrow(/inside the worker directory/);
+    await expect(tool.execute({ path: 'missing.md' }, { sessionID: binding.routerSessionId, agent: 'router' })).rejects.toThrow(/file_not_found/);
+  });
+
   test('session.moved updates binding directory and metadata.updated without metadata does not drop role', async () => {
     const mock = createMock();
     const runtime = createRouterRuntime(mock.ctx);
@@ -461,16 +488,17 @@ describe('plugin runtime: RPC and hooks', () => {
     const mock = createMock();
     const cleanup = await (plugin as { setup: (ctx: PluginContext) => Promise<() => void> }).setup(mock.ctx);
     try {
-      expect(mock.state.tools.map((tool) => tool.name)).toEqual(['router_forward_to_worker']);
+      expect(mock.state.tools.map((tool) => tool.name)).toEqual(['router_forward_to_worker', 'router_send_file']);
       expect(mock.state.commands.map((command) => command.name)).toEqual(['router-attach', 'router-detach']);
 
       const contextHook = mock.state.contextHook;
       const executeHook = mock.state.executeHook;
       if (!contextHook || !executeHook) throw new Error('hooks not registered');
 
-      const tools = { router_forward_to_worker: {}, shell: {} };
+      const tools = { router_forward_to_worker: {}, router_send_file: {}, shell: {} };
       await contextHook({ sessionID: 'ses_worker', tools });
       expect('router_forward_to_worker' in tools).toBe(false);
+      expect('router_send_file' in tools).toBe(false);
       expect('shell' in tools).toBe(true);
 
       const binding = getBindingByChat(openRouterDb(), 'chat:1');
@@ -478,13 +506,16 @@ describe('plugin runtime: RPC and hooks', () => {
       const attachCommand = mock.state.commands.find((command) => command.name === 'router-attach')!;
       await attachCommand.execute({ sessionID: 'ses_worker', prompt: { text: 'chat:hooks' } });
       const created = getBindingByChat(openRouterDb(), 'chat:hooks')!;
-      const routerTools = { router_forward_to_worker: {}, shell: {} };
+      const routerTools = { router_forward_to_worker: {}, router_send_file: {}, shell: {} };
       await contextHook({ sessionID: created.routerSessionId, tools: routerTools });
       expect('router_forward_to_worker' in routerTools).toBe(true);
+      expect('router_send_file' in routerTools).toBe(true);
 
       await expect(executeHook({ tool: 'shell', sessionID: created.routerSessionId, agent: 'router' })).rejects.toThrow(/cannot execute tool/);
       await expect(executeHook({ tool: 'router_forward_to_worker', sessionID: created.routerSessionId, agent: 'router' })).resolves.toBeUndefined();
+      await expect(executeHook({ tool: 'router_send_file', sessionID: created.routerSessionId, agent: 'router' })).resolves.toBeUndefined();
       await expect(executeHook({ tool: 'router_forward_to_worker', sessionID: 'ses_worker', agent: 'build' })).rejects.toThrow(/only available in a router session/);
+      await expect(executeHook({ tool: 'router_send_file', sessionID: 'ses_worker', agent: 'build' })).rejects.toThrow(/only available in a router session/);
       await expect(executeHook({ tool: 'shell', sessionID: 'ses_worker', agent: 'build' })).resolves.toBeUndefined();
     } finally {
       cleanup();

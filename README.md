@@ -1,8 +1,10 @@
 # opencode-router
 
-一个以 OpenCode 插件为核心、可选附带 OpenChamber 面板的 **worker-first IM Router**。
+一个以 OpenCode 插件为核心、可选附带 OpenChamber 面板和企微渠道适配器的 **worker-first IM Router**。
 
 项目只实现一种工作模式：**worker session 先存在，router session 后挂载**。用户在正在使用的 worker session 里执行 `/router-attach <chat>`，插件会创建一个隐藏归档的 `router` agent session，并把 `群聊 ↔ router ↔ worker` 绑定起来。之后群聊消息进入 router，由 router 作为 IM 边界层决定回复、忽略或转发给 worker；worker 始终是普通 coding session，不感知 IM，也不需要调用任何 router 专用工具。
+
+当前内置的渠道适配器是 **企业微信智能机器人长连接**（`channels/wecom`），支持读取文本/图文混排/语音转文字/图片/文件消息及其引用内容、发送 Markdown 消息、发送文件。
 
 > 旧的 router-first 多 worker 模式（`router_dispatch` / `tasks`）已经删除。
 
@@ -22,8 +24,8 @@
                                                   └─> 渠道适配器发送到群聊
 ```
 
-- Worker 看到的模型工具列表里没有 `router_forward_to_worker`（由 `session.hook("context")` 按 session 移除）。
-- Router session 只有 `router_forward_to_worker` 一个工具：session permissions 为 deny `*` + allow 该工具，`execute.before` hook 再做一层拦截。
+- Worker 看到的模型工具列表里没有 `router_forward_to_worker` / `router_send_file`（由 `session.hook("context")` 按 session 移除）。
+- Router session 只有 `router_forward_to_worker` 和 `router_send_file` 两个工具：session permissions 为 deny `*` + allow 这两个工具，`execute.before` hook 再做一层拦截。
 - Router 与 worker 之间没有直接的模型到模型通道，插件是消息总线和控制面。
 
 ## 目录结构
@@ -35,8 +37,9 @@
 | `openchamber-extension/panel/` | OpenChamber 右侧面板（SolidJS 编译为 IIFE） |
 | `openchamber-extension/service/` | OpenChamber host 进程内的只读 HTTP service，读取 SQLite 并返回 `/bindings` |
 | `openchamber-extension/plugin/` | 随扩展分发的插件构建产物与 package 元数据 |
+| `channels/wecom/` | 企业微信智能机器人长连接适配器（WebSocket 客户端、消息格式化、OpenCode RPC 客户端、outbox 投递） |
 | `opencode-plugin/dist/` | 独立插件构建产物 |
-| `tests/` | Bun 测试：数据库/迁移、扩展 service、插件运行时（mock ctx） |
+| `tests/` | Bun 测试：数据库/迁移、扩展 service、插件运行时（mock ctx）、企微适配器 |
 | `docs/` | Phase 0–3 的实机验证记录 |
 
 ## 安装与使用
@@ -56,6 +59,7 @@ bun test tests
 - `openchamber-extension/plugin/index.js`
 - `openchamber-extension/service/main.js`
 - `openchamber-extension/panel/main.js`
+- `channels/wecom/dist/main.js`
 
 ### 2. 在 OpenCode 中启用插件
 
@@ -70,7 +74,7 @@ bun test tests
 插件启动后会注册：
 
 - `router` agent：`mode: "primary"`、`hidden: true`，固定 system prompt 和 router 权限；
-- 工具 `router_forward_to_worker`；
+- 工具 `router_forward_to_worker`、`router_send_file`；
 - slash commands `/router-attach`、`/router-detach`；
 - RPC 服务 `opencode-router`；
 - 事件订阅与 SQLite 数据库。
@@ -112,6 +116,35 @@ bun test tests
 - 点击一行通过 `host.openSession(routerSessionId)` 打开已归档的 router session；
 - 支持 Refresh；加载中目录切换会由最新请求胜出，错误态会清空旧列表并展示错误信息。
 
+### 5. 企业微信适配器
+
+适配器位于 `channels/wecom`，使用企业微信智能机器人 **API 模式 + 长连接（WebSocket）**，不需要公网回调地址。
+
+配置方式（二选一）：
+
+- 环境变量：`WECOM_BOT_ID`、`WECOM_BOT_SECRET`、`OPENCODE_URL`、`OPENCODE_PASSWORD`、`OPENCODE_DIRECTORY`；
+- 配置文件：默认读取 `~/.config/opencode-router/wecom.json`（或 `OPENCODE_ROUTER_WECOM_CONFIG` 指定的路径），格式参考 `channels/wecom/config.example.json`。
+
+启动：
+
+```bash
+# 从源码运行
+bun run wecom
+
+# 或运行构建产物
+bun channels/wecom/dist/main.js
+```
+
+适配器职责：
+
+- 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
+- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；将消息文本（含引用内容）通过 OpenCode RPC `inboundMessage` 转给绑定的 router；`msgid` 作为幂等 `messageId`；
+- 读取消息类型：文本、图文混排（文本 + 图片占位）、语音转文字、图片/文件/视频占位；引用支持 `text` / `mixed` / `voice` / `image` / `file` / `video`；
+- 轮询 OpenCode RPC `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
+- 失败处理：网络/上传等临时错误不 ack，下次轮询重试；文件不存在/为空/超限等永久错误发送错误提示后 ack。
+
+使用流程：先在 OpenCode 中打开一个 worker session，执行 `/router-attach <企微chatid>`；之后在该群/单聊中给机器人发消息即可。群聊的 `chatid` 可在适配器日志中看到（`message chat=...`）。
+
 ## RPC 接口
 
 插件通过 `opencode-router` RPC 暴露控制面（供渠道适配器和工具调用；OpenChamber service 只读 SQLite，不经过 RPC）：
@@ -123,19 +156,25 @@ bun test tests
 | `touch` | `{ chatId }` | 更新绑定最近活跃时间 |
 | `listBindings` | `{}` | 列出绑定及 pending outbox 数量 |
 | `unbind` | `{ bindingId? , chatId? }` | 解除绑定并移除 router session；优先 `bindingId`，否则使用 `chatId` |
-| `listOutbox` | `{ status? }` | 查询 outbox（`pending` / `delivered`） |
+| `listOutbox` | `{ status? }` | 查询 outbox（`pending` / `delivered`），包含 `router_reply`、`router_failed`、`file` 类型 |
 | `drainOutbox` | `{ limit?, ack? }` | 读取 pending outbox；`ack: true` 会在事务中标记 delivered 并返回已更新行。推荐先 `ack: false` 读取，渠道发送成功后再调用 `ackOutbox`，避免发送失败丢消息 |
 | `ackOutbox` | `{ id }` | 将指定 outbox 标记为 delivered |
 
 ## 通信与事件机制
 
-### Router → Worker
+### Router → Worker / 文件
 
 `router_forward_to_worker({ text })` 工具执行时：
 
 1. 校验调用 session 是 router session 且存在绑定；
 2. 调用 `ctx.session.prompt({ sessionID: workerSessionId, text })`；
 3. 记录一次 pending forward，用于 worker 无文本结束时决定是否注入占位提示。
+
+`router_send_file({ path, filename? })` 工具执行时：
+
+1. 校验 router session 与绑定，解析并限制路径在 `binding.directory` 内；
+2. 校验文件存在、非空、不超过 50MB；
+3. 写入 outbox，`kind: "file"`，payload 含 `{ sessionID, chatId, path, filename, size }`，由渠道适配器上传并发送。
 
 ### Worker → Router
 
@@ -156,7 +195,8 @@ bun test tests
 - Worker 成功且没有文本、也没有 pending forward（例如手动 compaction 等控制类执行）：不唤醒 router；
 - Worker 失败/中断：注入 `[worker failed]\n<error>` 或 `[worker interrupted]\n<reason>`；
 - Router 成功：每个有文本的最终回复写入 outbox，`kind: "router_reply"`，幂等键 `router_reply:<messageID>`，payload 含 `{ sessionID, messageID, text, chatId }`；没有文本的 turn 不产生群消息；
-- Router 失败/中断：写入 `kind: "router_failed"` 的 outbox 记录（幂等键 `router_failed:<eventID>` / `router_interrupted:<eventID>`），payload 含 `{ sessionID, chatId, error }`。
+- Router 失败/中断：写入 `kind: "router_failed"` 的 outbox 记录（幂等键 `router_failed:<eventID>` / `router_interrupted:<eventID>`），payload 含 `{ sessionID, chatId, error }`；
+- Router 发文件：`router_send_file` 写入 `kind: "file"` 的 outbox 记录，由渠道适配器上传并发送。
 
 ### 唤醒持久化与幂等
 
@@ -205,7 +245,8 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 
 ## 已知限制
 
-- 还没有内置真实 IM 渠道适配器；`inboundMessage` / `drainOutbox` / `ackOutbox` 目前通过插件 RPC 暴露，需要渠道层自行接入。
+- 目前只内置企业微信渠道适配器（`channels/wecom`），且只支持长连接 WebSocket 模式；没有流式输出，回复以一次性 Markdown 消息发送（不是 `template_card` 模板卡片）。
+- 企微适配器读取消息时不会下载/解密入站图片、文件、视频，只以占位文本传给 router；引用内容支持文本/图文混排/语音/图片/文件占位。
 - `/router-attach` 成功后暂时没有在 worker UI 中显示显式确认消息。
 - Router session 使用归档隐藏：不出现在 sidebar 活跃列表，但仍会出现在 OpenChamber 的 Archive 页面。
 - Worker 使用 OpenCode 默认 `build` agent。
@@ -219,4 +260,4 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 - `docs/phase2-verification.md`：早期 router-first 模式验证（该模式已删除，仅作历史记录）
 - `docs/phase3-verification.md`：worker-first 模式实机验证
 
-当前测试：`bun test tests` 共 22 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离）。
+当前测试：`bun test tests` 共 30 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发。

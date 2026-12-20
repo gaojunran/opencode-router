@@ -1,0 +1,11 @@
+{
+  "botId": "your-wecom-bot-id",
+  "secret": "your-wecom-bot-secret",
+  "wsUrl": "wss://openws.work.weixin.qq.com",
+  "opencodeUrl": "http://127.0.0.1:4096",
+  "opencodePassword": "",
+  "directory": "/path/to/project",
+  "pollIntervalMs": 1000,
+  "heartbeatIntervalMs": 30000,
+  "requestTimeoutMs": 10000
+}

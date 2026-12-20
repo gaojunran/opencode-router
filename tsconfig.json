@@ -24,6 +24,7 @@
     "opencode-plugin/src",
     "openchamber-extension/panel",
     "openchamber-extension/service",
+    "channels/wecom/src",
     "tests"
   ]
 }

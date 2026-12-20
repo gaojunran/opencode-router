@@ -1,6 +1,7 @@
 // opencode-plugin/src/index.ts
 import { createHash, randomUUID } from "node:crypto";
-import { resolve as resolve2 } from "node:path";
+import { statSync } from "node:fs";
+import { basename, resolve as resolve2, sep } from "node:path";
 
 // shared/db.ts
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -309,9 +310,12 @@ var PLUGIN_VERSION = "0.3.0";
 var RPC_ID = "opencode-router";
 var ROUTER_AGENT_ID = "router";
 var ROUTER_TOOL = "router_forward_to_worker";
+var ROUTER_SEND_FILE_TOOL = "router_send_file";
+var ROUTER_TOOLS = [ROUTER_TOOL, ROUTER_SEND_FILE_TOOL];
+var MAX_OUTBOX_FILE_BYTES = 50 * 1024 * 1024;
 var ROUTER_PERMISSIONS = [
   { action: "*", resource: "*", effect: "deny" },
-  { action: ROUTER_TOOL, resource: "*", effect: "allow" }
+  ...ROUTER_TOOLS.map((tool) => ({ action: tool, resource: "*", effect: "allow" }))
 ];
 var ROUTER_SYSTEM_PROMPT = `You are the OpenCode Router: the IM-facing layer for one attached worker session.
 
@@ -321,7 +325,8 @@ The worker is a normal coding session: it does not know about IM or any router-s
 Your responsibilities:
 - Decide what should happen with each group message. You may answer directly, ignore background chatter, or forward work to the attached worker with router_forward_to_worker.
 - When forwarding, write a clear, self-contained message for the worker. Do not mention IM internals or ask it to call router tools.
-- When a [worker reply] arrives, decide how to present it to the group: summarize or format it to a suitable length and tone. Your final assistant text is what gets sent back to the group.
+- When a [worker reply] arrives, decide how to present it to the group: summarize or format it to a suitable length and tone. Your final assistant text is what gets sent back to the group as a markdown message.
+- If the user asks for a file, or the worker produced a file that should be delivered, call router_send_file with the file path (it must be inside the worker directory). You may also send a short markdown message with your final text.
 - When a [worker failed] or [worker interrupted] arrives, explain the failure concisely or stay silent if appropriate.
 - Do not implement coding tasks yourself. You only coordinate and communicate.
 
@@ -916,6 +921,61 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
         updateBindingLastActive(db, binding.id, Date.now());
         return result({ ok: true, workerSessionId: binding.workerSessionId });
       }
+    },
+    {
+      name: ROUTER_SEND_FILE_TOOL,
+      description: "Queue a file inside the worker directory to be sent to the bound chat. The channel adapter uploads and delivers it.",
+      options: { codemode: false },
+      input: jsonObject({
+        path: { type: "string", description: "Path to the file, absolute or relative to the worker directory." },
+        filename: { type: "string", description: "Optional filename shown in the chat." }
+      }, ["path"]),
+      execute: async (raw, context) => {
+        const binding = await requireRouterBinding(context.sessionID);
+        const input = raw ?? {};
+        const rawPath = typeof input.path === "string" ? input.path.trim() : "";
+        if (!rawPath)
+          throw new Error("path is required");
+        if (!binding.directory)
+          throw new Error("binding has no directory");
+        const root = resolve2(binding.directory);
+        const target = resolve2(root, rawPath);
+        if (target !== root && !target.startsWith(`${root}${sep}`)) {
+          throw new Error("file path must be inside the worker directory");
+        }
+        let size = 0;
+        try {
+          const stat = statSync(target);
+          if (!stat.isFile())
+            throw new Error("path is not a file");
+          size = stat.size;
+        } catch (error) {
+          throw new Error(`file_not_found: ${errorOf(error)}`);
+        }
+        if (size <= 0)
+          throw new Error("file is empty");
+        if (size > MAX_OUTBOX_FILE_BYTES)
+          throw new Error("file too large (max 50MB)");
+        const requestedName = typeof input.filename === "string" ? input.filename.trim() : "";
+        const filename = requestedName ? basename(requestedName) : basename(target);
+        insertOutbox(db, {
+          id: `out_${randomUUID()}`,
+          bindingId: binding.id,
+          routerSessionId: binding.routerSessionId,
+          kind: "file",
+          payload: JSON.stringify({
+            sessionID: binding.routerSessionId,
+            chatId: binding.chatId,
+            path: target,
+            filename,
+            size
+          }),
+          idempotencyKey: `router_file:${randomUUID()}`,
+          createdAt: Date.now()
+        });
+        updateBindingLastActive(db, binding.id, Date.now());
+        return result({ ok: true, queued: true, path: target, filename, size });
+      }
     }
   ];
   const commandDefinitions = [
@@ -1032,7 +1092,8 @@ var src_default = {
     });
     await ctx.session.hook("context", async (event) => {
       if (!await runtime.isRouterSession(event.sessionID)) {
-        delete event.tools[ROUTER_TOOL];
+        for (const tool of ROUTER_TOOLS)
+          delete event.tools[tool];
       }
     });
     await ctx.tool.transform((editor) => {
@@ -1042,13 +1103,13 @@ var src_default = {
     await ctx.tool.hook("execute.before", async (event) => {
       const isRouter = await runtime.isRouterSession(event.sessionID);
       if (isRouter) {
-        if (event.tool !== ROUTER_TOOL) {
-          throw new Error(`Router session cannot execute tool "${event.tool}". Use ${ROUTER_TOOL} to forward work to the attached worker.`);
+        if (!ROUTER_TOOLS.includes(event.tool)) {
+          throw new Error(`Router session cannot execute tool "${event.tool}". Use router tools to forward work or send files.`);
         }
         return;
       }
-      if (event.tool === ROUTER_TOOL) {
-        throw new Error(`${ROUTER_TOOL} is only available in a router session`);
+      if (ROUTER_TOOLS.includes(event.tool)) {
+        throw new Error(`${event.tool} is only available in a router session`);
       }
     });
     if (ctx.command?.transform) {

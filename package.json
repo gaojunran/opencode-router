@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun run build:plugin && bun run build:extension",
+    "build": "bun run build:plugin && bun run build:extension && bun run build:wecom",
+    "build:wecom": "bun build channels/wecom/src/main.ts --target=node --format=esm --outfile=channels/wecom/dist/main.js",
+    "wecom": "bun run channels/wecom/src/main.ts",
     "build:plugin": "bun build opencode-plugin/src/index.ts --target=node --format=esm --outfile=opencode-plugin/dist/index.js",
     "build:extension": "bun run build:extension:panel && bun run build:extension:service && bun run build:extension:plugin",
     "build:extension:panel": "bun build openchamber-extension/panel/main.ts --target=browser --format=iife --minify --outfile=openchamber-extension/panel/main.js",
