@@ -63,7 +63,7 @@ CREATE INDEX IF NOT EXISTS outbox_binding_id ON outbox(binding_id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
 CREATE INDEX IF NOT EXISTS wakes_binding_id ON wakes(binding_id);
 `;
-var routerDataDir = () => join(homedir(), ".local/share/opencode-router");
+var routerDataDir = () => join(process.env.HOME || homedir(), ".local/share/opencode-router");
 var routerConfigPath = () => join(routerDataDir(), "config.json");
 var defaultRouterDbPath = () => join(routerDataDir(), "router.db");
 var resolveRouterDbPath = () => {

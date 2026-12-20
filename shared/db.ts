@@ -60,7 +60,7 @@ CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
 CREATE INDEX IF NOT EXISTS wakes_binding_id ON wakes(binding_id);
 `;
 
-const routerDataDir = (): string => join(homedir(), '.local/share/opencode-router');
+const routerDataDir = (): string => join(process.env.HOME || homedir(), '.local/share/opencode-router');
 const routerConfigPath = (): string => join(routerDataDir(), 'config.json');
 const defaultRouterDbPath = (): string => join(routerDataDir(), 'router.db');
 

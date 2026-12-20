@@ -314,6 +314,30 @@ describe('plugin runtime: events and communication', () => {
     });
   });
 
+  test('leading harness tags are stripped from worker replies and router outbox text', async () => {
+    const mock = createMock();
+    const runtime = createRouterRuntime(mock.ctx);
+    const binding = await attach(runtime);
+    const routerID = binding.routerSessionId;
+
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_worker' } });
+    await runtime.handleEvent({ type: 'session.step.started', data: { sessionID: 'ses_worker', assistantMessageID: 'msg_w1' } });
+    await runtime.handleEvent({ type: 'session.text.ended', data: { sessionID: 'ses_worker', assistantMessageID: 'msg_w1', ordinal: 0, text: '§2§ 17 × 23 = 391。' } });
+    mock.state.contexts.set('ses_worker', [assistant('msg_w1', '§2§ 17 × 23 = 391。'), idle()]);
+    await runtime.handleEvent({ id: 'evt_w1', type: 'session.execution.succeeded', data: { sessionID: 'ses_worker' } });
+    expect(mock.state.syntheticDelivered[0]?.text).toBe('[worker reply]\n17 × 23 = 391。');
+
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: routerID } });
+    await runtime.handleEvent({ type: 'session.step.started', data: { sessionID: routerID, assistantMessageID: 'msg_r1' } });
+    await runtime.handleEvent({ type: 'session.text.ended', data: { sessionID: routerID, assistantMessageID: 'msg_r1', ordinal: 0, text: '§5§ worker 的回答：**17 × 23 = 391**。' } });
+    mock.state.contexts.set(routerID, [assistant('msg_r1', '§5§ worker 的回答：**17 × 23 = 391**。'), idle()]);
+    await runtime.handleEvent({ id: 'evt_r1', type: 'session.execution.succeeded', data: { sessionID: routerID } });
+
+    const outbox = listOutbox(openRouterDb());
+    expect(outbox).toHaveLength(1);
+    expect(JSON.parse(outbox[0]!.payload).text).toBe('worker 的回答：**17 × 23 = 391**。');
+  });
+
   test('one worker execution with multiple idle-delimited turns wakes router once per final reply', async () => {
     const mock = createMock();
     const runtime = createRouterRuntime(mock.ctx);

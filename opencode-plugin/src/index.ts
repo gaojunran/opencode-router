@@ -71,7 +71,8 @@ Your responsibilities:
 If nothing should be sent to the group, produce no final text.`;
 
 const DB_SYMBOL = Symbol.for('opencode-router.db');
-const globalState = globalThis as typeof globalThis & { [DB_SYMBOL]?: DatabaseSync };
+type DbState = { path: string; db: DatabaseSync };
+const globalState = globalThis as typeof globalThis & { [DB_SYMBOL]?: DbState };
 const WECOM_RUNTIME_SYMBOL = Symbol.for('opencode-router.wecom');
 
 type EmbeddedWecomState = {
@@ -96,13 +97,23 @@ export const stopEmbeddedWecomForTests = (): void => {
   state.runtime = null;
 };
 
+const stripHarnessTag = (text: string): string => text.trim().replace(/^§\d+§\s*/, '').trim();
+
 const getDb = (): DatabaseSync => {
-  if (!globalState[DB_SYMBOL]) {
-    const path = resolveRouterDbPath();
+  const path = resolveRouterDbPath();
+  const raw = globalState[DB_SYMBOL] as unknown as { path?: string; db?: DatabaseSync } | DatabaseSync | undefined;
+  const current = raw && 'db' in raw ? raw : undefined;
+  const currentDb = current?.db ?? (raw as DatabaseSync | undefined);
+  if (!current || current.path !== path) {
+    try {
+      currentDb?.close();
+    } catch {
+      // The previous runtime may already have closed it.
+    }
     persistRouterDbPath(path);
-    globalState[DB_SYMBOL] = openRouterDb({ path });
+    globalState[DB_SYMBOL] = { path, db: openRouterDb({ path }) };
   }
-  return globalState[DB_SYMBOL];
+  return globalState[DB_SYMBOL]!.db;
 };
 
 type ModelRef = { providerID: string; id: string; variant?: string };
@@ -590,7 +601,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
       bindingId: binding.id,
       routerSessionId: binding.routerSessionId,
       kind: 'router_reply',
-      payload: JSON.stringify({ sessionID: binding.routerSessionId, messageID, text, chatId: binding.chatId }),
+      payload: JSON.stringify({ sessionID: binding.routerSessionId, messageID, text: stripHarnessTag(text), chatId: binding.chatId }),
       idempotencyKey: `router_reply:${messageID}`,
       createdAt: Date.now(),
     });
@@ -691,7 +702,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
       if (event.type === 'session.execution.succeeded') {
         const finals = await resolveFinalAssistants(sessionID, state);
         for (const final of finals) {
-          const text = final.text.trim();
+          const text = stripHarnessTag(final.text);
           if (text) insertRouterReply(routerBinding, final.messageID, text);
         }
         return;
@@ -719,9 +730,10 @@ export const createRouterRuntime = (ctx: PluginContext) => {
       const replies = finals.filter((final) => final.text.trim().length > 0);
       const pending = pendingWorkerInputs.get(sessionID) ?? 0;
       pendingWorkerInputs.delete(sessionID);
-      if (replies.length > 0) {
-        for (const reply of replies) {
-          await wakeRouter(workerBinding, `[worker reply]\n${reply.text.trim()}`, `worker_reply:${sessionID}:${reply.messageID}`);
+      const cleanedReplies = replies.map((reply) => ({ ...reply, text: stripHarnessTag(reply.text) })).filter((reply) => reply.text.length > 0);
+      if (cleanedReplies.length > 0) {
+        for (const reply of cleanedReplies) {
+          await wakeRouter(workerBinding, `[worker reply]\n${reply.text}`, `worker_reply:${sessionID}:${reply.messageID}`);
         }
       } else if (pending > 0) {
         await wakeRouter(

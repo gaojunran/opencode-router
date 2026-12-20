@@ -61,7 +61,7 @@ CREATE INDEX IF NOT EXISTS outbox_binding_id ON outbox(binding_id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
 CREATE INDEX IF NOT EXISTS wakes_binding_id ON wakes(binding_id);
 `;
-var routerDataDir = () => join(homedir(), ".local/share/opencode-router");
+var routerDataDir = () => join(process.env.HOME || homedir(), ".local/share/opencode-router");
 var routerConfigPath = () => join(routerDataDir(), "config.json");
 var defaultRouterDbPath = () => join(routerDataDir(), "router.db");
 var resolveRouterDbPath = () => {
@@ -1126,13 +1126,20 @@ var stopEmbeddedWecomForTests = () => {
   state.ctx = null;
   state.runtime = null;
 };
+var stripHarnessTag = (text) => text.trim().replace(/^§\d+§\s*/, "").trim();
 var getDb = () => {
-  if (!globalState[DB_SYMBOL]) {
-    const path = resolveRouterDbPath();
+  const path = resolveRouterDbPath();
+  const raw = globalState[DB_SYMBOL];
+  const current = raw && "db" in raw ? raw : undefined;
+  const currentDb = current?.db ?? raw;
+  if (!current || current.path !== path) {
+    try {
+      currentDb?.close();
+    } catch {}
     persistRouterDbPath(path);
-    globalState[DB_SYMBOL] = openRouterDb({ path });
+    globalState[DB_SYMBOL] = { path, db: openRouterDb({ path }) };
   }
-  return globalState[DB_SYMBOL];
+  return globalState[DB_SYMBOL].db;
 };
 var errorOf = (error) => error instanceof Error ? error.message : String(error);
 var errorText = (error) => {
@@ -1492,7 +1499,7 @@ var createRouterRuntime = (ctx) => {
       bindingId: binding.id,
       routerSessionId: binding.routerSessionId,
       kind: "router_reply",
-      payload: JSON.stringify({ sessionID: binding.routerSessionId, messageID, text, chatId: binding.chatId }),
+      payload: JSON.stringify({ sessionID: binding.routerSessionId, messageID, text: stripHarnessTag(text), chatId: binding.chatId }),
       idempotencyKey: `router_reply:${messageID}`,
       createdAt: Date.now()
     });
@@ -1596,7 +1603,7 @@ var createRouterRuntime = (ctx) => {
       if (event.type === "session.execution.succeeded") {
         const finals = await resolveFinalAssistants(sessionID, state);
         for (const final of finals) {
-          const text = final.text.trim();
+          const text = stripHarnessTag(final.text);
           if (text)
             insertRouterReply(routerBinding, final.messageID, text);
         }
@@ -1625,10 +1632,11 @@ var createRouterRuntime = (ctx) => {
       const replies = finals.filter((final) => final.text.trim().length > 0);
       const pending = pendingWorkerInputs.get(sessionID) ?? 0;
       pendingWorkerInputs.delete(sessionID);
-      if (replies.length > 0) {
-        for (const reply of replies) {
+      const cleanedReplies = replies.map((reply) => ({ ...reply, text: stripHarnessTag(reply.text) })).filter((reply) => reply.text.length > 0);
+      if (cleanedReplies.length > 0) {
+        for (const reply of cleanedReplies) {
           await wakeRouter(workerBinding, `[worker reply]
-${reply.text.trim()}`, `worker_reply:${sessionID}:${reply.messageID}`);
+${reply.text}`, `worker_reply:${sessionID}:${reply.messageID}`);
         }
       } else if (pending > 0) {
         await wakeRouter(workerBinding, `[worker reply]
