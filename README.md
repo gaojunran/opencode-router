@@ -125,8 +125,10 @@ bun test tests
 
 配置方式（二选一）：
 
-- 环境变量：`WECOM_BOT_ID`、`WECOM_BOT_SECRET`；可选 `WECOM_WS_URL`、`WECOM_POLL_INTERVAL_MS`、`WECOM_HEARTBEAT_INTERVAL_MS`、`WECOM_REQUEST_TIMEOUT_MS`、`OPENCODE_ROUTER_WECOM_CONFIG`、`OPENCODE_ROUTER_WECOM_DEBUG=1`；
-- 配置文件：默认读取 `~/.config/opencode-router/wecom.json`（或 `OPENCODE_ROUTER_WECOM_CONFIG` 指定的路径），格式参考 `channels/wecom/config.example.json`，字段为 `botId`、`secret`、`wsUrl`、`pollIntervalMs`、`heartbeatIntervalMs`、`requestTimeoutMs`。
+- 环境变量：`WECOM_BOT_ID`、`WECOM_BOT_SECRET`；可选 `WECOM_WS_URL`、`WECOM_POLL_INTERVAL_MS`、`WECOM_HEARTBEAT_INTERVAL_MS`、`WECOM_REQUEST_TIMEOUT_MS`、`WECOM_BTW_DEFAULT`、`OPENCODE_ROUTER_WECOM_CONFIG`、`OPENCODE_ROUTER_WECOM_DEBUG=1`；
+- 配置文件：默认读取 `~/.config/opencode-router/wecom.json`（或 `OPENCODE_ROUTER_WECOM_CONFIG` 指定的路径），格式参考 `channels/wecom/config.example.json`，字段为 `botId`、`secret`、`wsUrl`、`pollIntervalMs`、`heartbeatIntervalMs`、`requestTimeoutMs`、`btwDefault`。
+
+`btwDefault` 默认 `false`。设为 `true` 后，当前绑定的群聊/单聊默认进入 **btw 模式**：普通消息不再交给 router/worker，而是直接按 `/btw <消息>` 的方式 fork worker 做旁支探索；发送 `/main` 可把当前会话切回主 worker 模式（该覆盖按 chat 持久化到 SQLite）。在 btw 模式下发送不带问题的 `/btw` 可切回默认 btw 模式。配置修改后需要重启 OpenCode server 生效。
 
 未配置 `botId` / `secret` 时插件正常运行，不启动企微连接。配置后重启/加载 OpenCode 插件即可。
 
@@ -140,7 +142,7 @@ bun test tests
 适配器职责：
 
 - 连接 `wss://openws.work.weixin.qq.com`（可用 `wsUrl` 覆盖），发送 `aibot_subscribe` 认证，30 秒心跳，断线指数退避重连；
-- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；以 `/attach`、`/detach`、`/status`、`/btw`、`/help` 开头的消息（群聊中可带前置 `@机器人` 提及，如 `@junran 的小助手 /attach ses_xxx`）会先剥离提及，再交给插件 runtime 的 `handleCommand`，直接以 Markdown 回复；其他消息文本（含引用内容）交给 `inboundMessage`；`msgid` 作为幂等 `messageId`；
+- 接收 `aibot_msg_callback`：群聊使用 `chatid`，单聊使用 `from.userid` 作为 `chatId`；以 `/attach`、`/detach`、`/status`、`/btw`、`/main`、`/help` 开头的消息（群聊中可带前置 `@机器人` 提及，如 `@junran 的小助手 /attach ses_xxx`）会先剥离提及，再交给插件 runtime 的 `handleCommand`，直接以 Markdown 回复；其他消息文本（含引用内容）交给 `inboundMessage`；`msgid` 作为幂等 `messageId`；
 - 读取消息类型：文本、图文混排（文本 + 图片占位）、语音转文字、图片/文件/视频占位；引用支持 `text` / `mixed` / `voice` / `image` / `file` / `video`；
 - 轮询插件 runtime 的 `drainOutbox`：`router_reply` 通过 `aibot_send_msg` 发送 Markdown 消息（超过 20KB 按 UTF-8 自动分段）；`router_failed` 发送错误 Markdown；`file` 读取文件、三步分片上传临时素材并发送 `file` 消息；发送成功后 `ackOutbox`；
 - 失败处理：网络/上传等临时错误不 ack，下次轮询重试；文件不存在/为空/超限等永久错误发送错误提示后 ack。
@@ -151,8 +153,9 @@ bun test tests
 - **企微侧**：在群聊/单聊中发送 `/attach <sessionId>`（例如 `/attach ses_xxx`），插件会为这个 worker session 创建隐藏归档的 router session 并建立同样的绑定；
 - 企微侧还支持：
   - `/detach`：解除当前会话绑定，删除 router session，保留 worker session；
-  - `/status`：查看当前绑定的 worker session、router session、目录和待发送 outbox 数量；
-  - `/btw <question>`：即时 fork 当前绑定的 worker，把问题发给 fork 而不是主 worker；fork 继承 worker 的历史，适合做只读探索等不影响项目进度的旁支问题；fork 完成后自动删除，答案通过 router 整理后发回群聊；
+  - `/status`：查看当前绑定的 worker session、router session、目录、当前模式和待发送 outbox 数量；
+  - `/btw <question>`：即时 fork 当前绑定的 worker，把问题发给 fork 而不是主 worker；fork 继承 worker 的历史，适合做只读探索等不影响项目进度的旁支问题；fork 完成后自动删除，答案通过 router 整理后发回群聊；当 `btwDefault=true` 时，`/btw` 不带问题可切回默认 btw 模式；
+  - `/main`：切回主 worker 模式，后续普通消息重新交给 router/worker（当 `btwDefault=true` 时用于退出默认 btw 模式）；
   - `/help`：显示命令帮助。
 
 企微侧斜杠命令不会进入 router 模型，而是由适配器识别后直接调用插件 runtime 处理并回复 Markdown。群聊的 `chatid` 可在插件日志中看到（`[opencode-router:wecom] message chat=...`）。
@@ -165,7 +168,7 @@ bun test tests
 | --- | --- | --- |
 | `health` | `{}` | 返回插件版本、数据库路径、schema 版本、当前目录 |
 | `inboundMessage` | `{ chatId, text, messageId? }` | 群消息进入绑定的 router session；`messageId` 会转换为确定性的 `msg_im_<hash>` 传给 `session.prompt`，重试同一 `messageId` 不会重复入队 |
-| `handleCommand` | `{ chatId, text, messageId? }` | 处理企微侧斜杠命令 `/attach` / `/detach` / `/status` / `/btw` / `/help`，返回 `{ ok, reply?, error? }` |
+| `handleCommand` | `{ chatId, text, messageId? }` | 处理企微侧斜杠命令 `/attach` / `/detach` / `/status` / `/btw` / `/main` / `/help`，返回 `{ ok, reply?, error? }` |
 | `touch` | `{ chatId }` | 更新绑定最近活跃时间 |
 | `listBindings` | `{}` | 列出绑定及 pending outbox 数量 |
 | `unbind` | `{ bindingId? , chatId? }` | 解除绑定并移除 router session；优先 `bindingId`，否则使用 `chatId` |
@@ -207,7 +210,7 @@ bun test tests
 - Worker 成功但没有文本且此前有 router forward：注入 `[worker reply]\n(worker finished without a text reply)`；
 - Worker 成功且没有文本、也没有 pending forward（例如手动 compaction 等控制类执行）：不唤醒 router；
 - Worker 失败/中断：注入 `[worker failed]\n<error>` 或 `[worker interrupted]\n<reason>`；
-- `/btw` fork：创建并归档 fork 后向其 prompt 问题；fork execution 结束时同样按 idle 边界提取最终回复，注入 `[btw reply]\n...`（失败/中断为 `[btw failed]` / `[btw interrupted]`），随后删除 fork session；主 worker 不接收任何消息；
+- `/btw` fork（显式命令，或 `btwDefault=true` 且当前 chat 为 btw 模式时的普通入站消息）：创建并归档 fork 后向其 prompt 问题；fork execution 结束时同样按 idle 边界提取最终回复，注入 `[btw reply]\n...`（失败/中断为 `[btw failed]` / `[btw interrupted]`），随后删除 fork session；主 worker 不接收任何消息；
 - Router 成功：每个有文本的最终回复写入 outbox，`kind: "router_reply"`，幂等键 `router_reply:<messageID>`，payload 含 `{ sessionID, messageID, text, chatId }`；没有文本的 turn 不产生群消息；
 - Router 失败/中断：写入 `kind: "router_failed"` 的 outbox 记录（幂等键 `router_failed:<eventID>` / `router_interrupted:<eventID>`），payload 含 `{ sessionID, chatId, error }`；
 - Router 发文件：`router_send_file` 写入 `kind: "file"` 的 outbox 记录，由渠道适配器上传并发送。
@@ -242,17 +245,19 @@ Worker 唤醒 router 的 synthetic 消息先写入 `wakes` 表（按 `idempotenc
 
 插件启动时会把实际使用的绝对路径写入 `config.json`，这样 OpenChamber host 启动只读 service 时即使没有继承 `OPENCODE_ROUTER_DB`，也能读取同一个数据库。
 
-SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式打开。Schema 版本为 2：
+SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式打开。Schema 版本为 3：
 
 - `schema_version`：单行版本记录（新库使用 `id = 1` 约束）；
 - `bindings`：`chat_id`、`router_session_id`、`worker_session_id` 唯一，保存目录、创建/更新时间等；
 - `outbox`：待发送群消息，`idempotency_key` 唯一；
-- `wakes`：待注入 router 的 synthetic 唤醒记录，`idempotency_key` 唯一。
+- `wakes`：待注入 router 的 synthetic 唤醒记录，`idempotency_key` 唯一；
+- `chat_modes`：每个 `chat_id` 的模式覆盖（`normal` / `btw`）；未覆盖时使用配置 `btwDefault`；解绑时随 binding 一起清理。
 
 迁移规则：
 
 - 空库或缺失版本记录的旧表：按新库初始化/重建；
-- v1 router-first 库：丢弃已删除的 `tasks` 和旧表，重建 v2 schema；
+- v1 router-first 库：丢弃已删除的 `tasks` 和旧表，重建当前 schema；
+- v2 库：原地 `CREATE TABLE IF NOT EXISTS` 补齐 `chat_modes` 并把版本更新为 3，保留已有 bindings/outbox/wakes；
 - 数据库版本高于插件支持版本：抛出明确错误并保留原数据，不做破坏性删除；
 - 迁移在 `BEGIN IMMEDIATE` 事务内完成，避免多进程并发打开时互相删表；
 - `deleteBinding` 在同一事务中清理该绑定的 pending outbox 和 wakes，已 delivered 的历史行保留。
@@ -275,4 +280,4 @@ SQLite 使用 WAL；插件是唯一写者，OpenChamber service 以只读方式�
 - `docs/phase2-verification.md`：早期 router-first 模式验证（该模式已删除，仅作历史记录）
 - `docs/phase3-verification.md`：worker-first 模式实机验证
 
-当前测试：`bun test tests` 共 38 个用例，覆盖数据库与迁移、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox、`/btw` fork 流程、企微侧斜杠命令）、企微消息格式化、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发、斜杠命令路由（含 @机器人 提及剥离）和 outbox Markdown 投递。
+当前测试：`bun test tests` 共 41 个用例，覆盖数据库与迁移（含 v2→v3）、扩展 service、插件运行时（attach/detach、事件状态机、outbox/wakes、RPC、hooks 角色隔离、文件 outbox、`/btw` fork 流程、`btwDefault` 与 `/main` 模式切换、企微侧斜杠命令）、企微消息格式化与配置解析、outbox 投递、WebSocket 认证/发送/上传与回调分发，以及插件内嵌企微适配器的配置启动、入站引用转发、斜杠命令路由（含 @机器人 提及剥离）和 outbox Markdown 投递。

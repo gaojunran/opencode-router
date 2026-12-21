@@ -680,6 +680,68 @@ describe('plugin runtime: chat slash commands', () => {
     expect(JSON.parse(outbox[0]!.payload).text).toBe('BTW 回答：它负责注册 router。');
   });
 
+  test('btwDefault routes normal messages to forks until /main, persists the override, and /btw restores default', async () => {
+    const mock = createMock();
+    const runtime = createRouterRuntime(mock.ctx, { btwDefault: true });
+    const binding = await attach(runtime, 'chat:default');
+    const run = (text: string) => runtime.handlers.handleCommand({ chatId: 'chat:default', text }) as Promise<{ ok: boolean; reply?: string; error?: string }>;
+    const inbound = (text: string, messageId: string) => runtime.handlers.inboundMessage({ chatId: 'chat:default', text, messageId }) as Promise<{ ok: boolean; error?: string; btw?: boolean; forkSessionId?: string }>;
+
+    const status = await run('/status');
+    expect(status.reply).toContain('btw（默认 fork worker');
+
+    const first = await inbound('默认探索', 'm_btw_default_1');
+    expect(first.ok).toBe(true);
+    expect(first.btw).toBe(true);
+    expect(first.forkSessionId).toBe('ses_fork_1');
+    expect(mock.state.prompts).toContainEqual({
+      sessionID: 'ses_fork_1',
+      text: '默认探索',
+      id: expect.stringMatching(/^msg_btw_/),
+    });
+    expect(mock.state.prompts.some((prompt) => prompt.sessionID === binding.routerSessionId)).toBe(false);
+
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_fork_1' } });
+    await runtime.handleEvent({ type: 'session.step.started', data: { sessionID: 'ses_fork_1', assistantMessageID: 'msg_btw_default_reply' } });
+    await runtime.handleEvent({ type: 'session.text.ended', data: { sessionID: 'ses_fork_1', assistantMessageID: 'msg_btw_default_reply', ordinal: 0, text: '默认探索结果' } });
+    mock.state.contexts.set('ses_fork_1', [assistant('msg_btw_default_reply', '默认探索结果'), idle()]);
+    await runtime.handleEvent({ id: 'evt_btw_default_1', type: 'session.execution.succeeded', data: { sessionID: 'ses_fork_1' } });
+    expect(mock.state.syntheticDelivered[0]?.text).toBe('[btw reply]\n默认探索结果');
+    expect(mock.state.sessions.has('ses_fork_1')).toBe(false);
+
+    const main = await run('/main');
+    expect(main.ok).toBe(true);
+    expect(main.reply).toContain('主 worker');
+    expect((await run('/status')).reply).toContain('main（主 worker）');
+
+    const second = await inbound('正常消息', 'm_btw_default_2');
+    expect(second.ok).toBe(true);
+    expect(second.btw).toBeUndefined();
+    expect(mock.state.prompts).toContainEqual({
+      sessionID: binding.routerSessionId,
+      text: '正常消息',
+      id: expect.stringMatching(/^msg_im_/),
+    });
+
+    const runtime2 = createRouterRuntime(mock.ctx, { btwDefault: true });
+    const third = await runtime2.handlers.inboundMessage({ chatId: 'chat:default', text: '重启后', messageId: 'm_btw_default_3' }) as { ok: boolean; btw?: boolean };
+    expect(third.ok).toBe(true);
+    expect(third.btw).toBeUndefined();
+    expect(mock.state.prompts).toContainEqual({
+      sessionID: binding.routerSessionId,
+      text: '重启后',
+      id: expect.stringMatching(/^msg_im_/),
+    });
+
+    const restore = await runtime2.handlers.handleCommand({ chatId: 'chat:default', text: '/btw' }) as { ok: boolean; reply?: string };
+    expect(restore.ok).toBe(true);
+    expect(restore.reply).toContain('默认 btw 模式');
+    const fourth = await runtime2.handlers.inboundMessage({ chatId: 'chat:default', text: '又探索', messageId: 'm_btw_default_4' }) as { ok: boolean; btw?: boolean; forkSessionId?: string };
+    expect(fourth.ok).toBe(true);
+    expect(fourth.btw).toBe(true);
+    expect(fourth.forkSessionId).toBe('ses_fork_2');
+  });
+
   test('/btw validates binding and cleans up the fork on failure', async () => {
     const mock = createMock();
     const runtime = createRouterRuntime(mock.ctx);

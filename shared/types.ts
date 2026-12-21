@@ -1,4 +1,6 @@
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+
+export type ChatMode = 'normal' | 'btw';
 
 export type AgentRouterMetadata = {
   version: 1;

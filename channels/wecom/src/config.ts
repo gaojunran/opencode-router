@@ -9,6 +9,7 @@ export type WecomConfig = {
   pollIntervalMs: number;
   heartbeatIntervalMs: number;
   requestTimeoutMs: number;
+  btwDefault: boolean;
 };
 
 type RawConfig = {
@@ -18,6 +19,7 @@ type RawConfig = {
   pollIntervalMs?: unknown;
   heartbeatIntervalMs?: unknown;
   requestTimeoutMs?: unknown;
+  btwDefault?: unknown;
 };
 
 const DEFAULT_WS_URL = 'wss://openws.work.weixin.qq.com';
@@ -45,6 +47,16 @@ const pickPositiveNumber = (value: unknown, fallback: number): number => {
   return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : fallback;
 };
 
+const pickBoolean = (value: unknown, fallback: boolean): boolean => {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+    if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  }
+  return fallback;
+};
+
 /**
  * Returns null when WeCom is not configured, so the plugin can run without a channel.
  */
@@ -57,6 +69,9 @@ export const loadWecomConfig = (env: NodeJS.ProcessEnv = process.env): WecomConf
   if (!botId || !secret) {
     throw new Error(`missing WeCom botId or secret (check WECOM_BOT_ID/WECOM_BOT_SECRET or ${configPath})`);
   }
+  const rawBtwDefault = typeof env.WECOM_BTW_DEFAULT === 'string' && env.WECOM_BTW_DEFAULT.trim()
+    ? env.WECOM_BTW_DEFAULT
+    : file.btwDefault;
   return {
     botId,
     secret,
@@ -64,5 +79,6 @@ export const loadWecomConfig = (env: NodeJS.ProcessEnv = process.env): WecomConf
     pollIntervalMs: pickPositiveNumber(env.WECOM_POLL_INTERVAL_MS ?? file.pollIntervalMs, 1000),
     heartbeatIntervalMs: pickPositiveNumber(env.WECOM_HEARTBEAT_INTERVAL_MS ?? file.heartbeatIntervalMs, 30_000),
     requestTimeoutMs: pickPositiveNumber(env.WECOM_REQUEST_TIMEOUT_MS ?? file.requestTimeoutMs, 10_000),
+    btwDefault: pickBoolean(rawBtwDefault, false),
   };
 };

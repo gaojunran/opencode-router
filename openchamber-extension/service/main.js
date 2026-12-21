@@ -12,7 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
-var SCHEMA_VERSION = 2;
+var SCHEMA_VERSION = 3;
 
 // shared/db.ts
 var SCHEMA_SQL = `
@@ -58,6 +58,12 @@ CREATE TABLE IF NOT EXISTS wakes (
   delivered_at INTEGER
 );
 
+CREATE TABLE IF NOT EXISTS chat_modes (
+  chat_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('normal', 'btw')),
+  updated_at INTEGER NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
 CREATE INDEX IF NOT EXISTS outbox_binding_id ON outbox(binding_id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes(status);
@@ -98,8 +104,11 @@ var migrate = (db) => {
     const hasLegacyTables = ["bindings", "outbox", "tasks"].some((name) => tables.has(name));
     if (version === SCHEMA_VERSION) {
       db.exec(SCHEMA_SQL);
+    } else if (version === 2) {
+      db.exec(SCHEMA_SQL);
+      db.prepare("UPDATE schema_version SET version = ? WHERE id = 1").run(SCHEMA_VERSION);
     } else if (version !== null || hasLegacyTables || hasVersionTable) {
-      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
+      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS chat_modes; DROP TABLE IF EXISTS schema_version;");
       db.exec(SCHEMA_SQL);
       db.prepare("INSERT INTO schema_version (id, version) VALUES (1, ?)").run(SCHEMA_VERSION);
     } else {

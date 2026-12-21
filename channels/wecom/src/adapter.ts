@@ -8,6 +8,8 @@ export type InboundResult = {
   bindingId?: string;
   routerSessionId?: string;
   workerSessionId?: string;
+  btw?: boolean;
+  forkSessionId?: string;
 };
 
 export type DrainOutboxResult = {
@@ -34,7 +36,7 @@ export type RouterRpc = {
   handleCommand(input: { chatId: string; text: string; messageId?: string }): Promise<CommandResult>;
 };
 
-const CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw))(?=\s|$)/i;
+const CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw|main))(?=\s|$)/i;
 
 /**
  * WeCom group text content includes the leading @bot mention (e.g.
@@ -272,6 +274,8 @@ export const createWecomAdapter = (options: {
         } else {
           logger.warn(`inboundMessage failed for chat ${inbound.chatId}: ${result.error ?? 'unknown error'}`);
         }
+      } else if (result.btw) {
+        logger.info(`btw fork chat=${inbound.chatId} session=${result.forkSessionId ?? 'unknown'}`);
       }
     } catch (error) {
       logger.error(`failed to forward inbound message: ${error instanceof Error ? error.message : String(error)}`);

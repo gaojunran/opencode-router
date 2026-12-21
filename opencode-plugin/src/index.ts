@@ -5,11 +5,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   ackOutbox,
   deleteBinding,
+  deleteChatMode,
   drainOutboxRows,
   getBindingByChat,
   getBindingById,
   getBindingBySession,
   getBindingByWorkerSession,
+  getChatMode,
   insertBinding,
   insertOutbox,
   insertWake,
@@ -20,6 +22,7 @@ import {
   openRouterDb,
   persistRouterDbPath,
   resolveRouterDbPath,
+  setChatMode,
   updateBindingDirectory,
   updateBindingLastActive,
 } from '../../shared/db.ts';
@@ -28,6 +31,7 @@ import {
   SCHEMA_VERSION,
   type AgentRouterMetadata,
   type BindingRow,
+  type ChatMode,
   type OutboxStatus,
 } from '../../shared/types.ts';
 import {
@@ -38,7 +42,7 @@ import {
   type InboundResult,
   type RouterRpc,
 } from '../../channels/wecom/src/adapter.ts';
-import { loadWecomConfig } from '../../channels/wecom/src/config.ts';
+import { loadWecomConfig, type WecomConfig } from '../../channels/wecom/src/config.ts';
 import { WeComWsClient, type WecomLogger } from '../../channels/wecom/src/ws-client.ts';
 
 const PLUGIN_ID = 'opencode-router';
@@ -335,6 +339,8 @@ const RPC_DEFINITION = {
           bindingId: { type: 'string' },
           routerSessionId: { type: 'string' },
           workerSessionId: { type: 'string' },
+          btw: { type: 'boolean' },
+          forkSessionId: { type: 'string' },
         },
         ['ok'],
       ),
@@ -357,8 +363,9 @@ const RPC_DEFINITION = {
   events: {},
 };
 
-export const createRouterRuntime = (ctx: PluginContext) => {
+export const createRouterRuntime = (ctx: PluginContext, options: { btwDefault?: boolean } = {}) => {
   const db = getDb();
+  const btwDefault = options.btwDefault === true;
   const roleCache = new Map<string, boolean>();
   const executions = new Map<string, ExecutionState>();
   const pendingWorkerInputs = new Map<string, number>();
@@ -402,6 +409,14 @@ export const createRouterRuntime = (ctx: PluginContext) => {
   const forkWorkerSession = async (sessionID: string): Promise<SessionInfo> => {
     if (typeof ctx.session.fork === 'function') return await ctx.session.fork({ sessionID });
     return await forkSessionViaHttp(sessionID);
+  };
+
+  const effectiveChatMode = (chatId: string): ChatMode =>
+    getChatMode(db, chatId) ?? (btwDefault ? 'btw' : 'normal');
+
+  const setChatModeOverride = (chatId: string, mode: ChatMode): void => {
+    if (mode === (btwDefault ? 'btw' : 'normal')) deleteChatMode(db, chatId);
+    else setChatMode(db, chatId, mode);
   };
 
   const wakeRouter = async (binding: BindingRow, text: string, idempotencyKey: string): Promise<boolean> => {
@@ -474,6 +489,41 @@ export const createRouterRuntime = (ctx: PluginContext) => {
       clearSessionState(sessionID);
       await removeForkSession(sessionID);
     }
+  };
+
+  const runBtw = async (
+    binding: BindingRow,
+    question: string,
+    messageId?: string,
+  ): Promise<{ ok: true; forkSessionId: string } | { ok: false; error: string }> => {
+    let fork: SessionInfo;
+    try {
+      fork = await forkWorkerSession(binding.workerSessionId);
+    } catch (error) {
+      return { ok: false, error: `btw_fork_failed: ${errorOf(error)}` };
+    }
+    try {
+      await ctx.session.update({ sessionID: fork.id, archived: true });
+    } catch (error) {
+      await removeForkSession(fork.id);
+      return { ok: false, error: `btw_archive_failed: ${errorOf(error)}` };
+    }
+    const btw = { binding, pending: false };
+    btwSessions.set(fork.id, btw);
+    try {
+      await ctx.session.prompt({
+        sessionID: fork.id,
+        text: question,
+        ...(messageId ? { id: deterministicMessageId('btw', messageId) } : {}),
+      });
+      btw.pending = true;
+    } catch (error) {
+      btwSessions.delete(fork.id);
+      await removeForkSession(fork.id);
+      return { ok: false, error: `btw_prompt_failed: ${errorOf(error)}` };
+    }
+    updateBindingLastActive(db, binding.id, Date.now());
+    return { ok: true, forkSessionId: fork.id };
   };
 
   const detachBinding = async (binding: BindingRow): Promise<void> => {
@@ -1075,6 +1125,18 @@ export const createRouterRuntime = (ctx: PluginContext) => {
       if (!chatId || !text) return { ok: false, error: 'chatId and text are required' };
       const binding = getBindingByChat(db, chatId);
       if (!binding) return { ok: false, error: 'chat_not_bound' };
+      if (effectiveChatMode(chatId) === 'btw') {
+        const btw = await runBtw(binding, text, messageId);
+        if (!btw.ok) return { ok: false, error: btw.error };
+        return {
+          ok: true,
+          bindingId: binding.id,
+          routerSessionId: binding.routerSessionId,
+          workerSessionId: binding.workerSessionId,
+          btw: true,
+          forkSessionId: btw.forkSessionId,
+        };
+      }
       updateBindingLastActive(db, binding.id, Date.now());
       try {
         await ctx.session.prompt({
@@ -1110,43 +1172,30 @@ export const createRouterRuntime = (ctx: PluginContext) => {
             '- `/detach` 解除当前会话绑定（保留 worker session）',
             '- `/status` 查看当前绑定状态',
             '- `/btw <question>` 即时 fork 当前 worker 做旁支探索，不向主 worker 追加消息',
+            '- `/main` 回到主 worker 模式（当 btwDefault=true 时退出默认 btw 模式）',
             '- `/help` 显示本帮助',
           ].join('\n'),
         };
       }
       if (command === '/btw') {
         const question = argsText;
-        if (!question) return { ok: false, error: 'usage: /btw <question>', reply: '用法：`/btw <问题>`' };
         const binding = getBindingByChat(db, chatId);
         if (!binding) return { ok: false, error: 'chat_not_bound', reply: '当前会话还没有绑定任何 worker session。' };
-        let fork: SessionInfo;
-        try {
-          fork = await forkWorkerSession(binding.workerSessionId);
-        } catch (error) {
-          return { ok: false, error: `btw_fork_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
+        if (!question) {
+          if (!btwDefault) return { ok: false, error: 'usage: /btw <question>', reply: '用法：`/btw <问题>`' };
+          setChatModeOverride(chatId, 'btw');
+          return { ok: true, reply: '已切换为默认 btw 模式：后续消息会 fork worker 做旁支探索，发送 /main 回到主 worker 模式。' };
         }
-        try {
-          await ctx.session.update({ sessionID: fork.id, archived: true });
-        } catch (error) {
-          await removeForkSession(fork.id);
-          return { ok: false, error: `btw_archive_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
-        }
-        const btw = { binding, pending: false };
-        btwSessions.set(fork.id, btw);
-        try {
-          await ctx.session.prompt({
-            sessionID: fork.id,
-            text: question,
-            ...(messageId ? { id: deterministicMessageId('btw', messageId) } : {}),
-          });
-          btw.pending = true;
-        } catch (error) {
-          btwSessions.delete(fork.id);
-          await removeForkSession(fork.id);
-          return { ok: false, error: `btw_prompt_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
-        }
+        const btw = await runBtw(binding, question, messageId);
+        if (!btw.ok) return { ok: false, error: btw.error, reply: `fork worker 失败：${btw.error}` };
+        return { ok: true, reply: `正在 fork worker 进行旁支探索（fork session: ${btw.forkSessionId}），完成后返回结果。` };
+      }
+      if (command === '/main') {
+        const binding = getBindingByChat(db, chatId);
+        if (!binding) return { ok: false, error: 'chat_not_bound', reply: '当前会话还没有绑定任何 worker session。' };
+        setChatModeOverride(chatId, 'normal');
         updateBindingLastActive(db, binding.id, Date.now());
-        return { ok: true, reply: `正在 fork worker 进行旁支探索（fork session: ${fork.id}），完成后返回结果。` };
+        return { ok: true, reply: '已切换回主 worker 模式：后续消息会正常交给 worker。' };
       }
       if (command === '/attach') {
         const sessionID = args.join(' ').trim();
@@ -1185,6 +1234,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
           return { ok: true, reply: '当前会话未绑定。发送 /attach ses_xxx 绑定一个 OpenCode session。' };
         }
         const pendingOutboxCount = listBindingSummaries(db).find((item) => item.id === binding.id)?.pendingOutboxCount ?? 0;
+        const mode = effectiveChatMode(chatId);
         return {
           ok: true,
           reply: [
@@ -1192,6 +1242,7 @@ export const createRouterRuntime = (ctx: PluginContext) => {
             `- worker session: ${binding.workerSessionId}`,
             `- router session: ${binding.routerSessionId}`,
             `- 目录: ${binding.directory ?? '未知'}`,
+            `- 模式: ${mode === 'btw' ? 'btw（默认 fork worker，/main 切回）' : 'main（主 worker）'}`,
             `- 待发送消息: ${pendingOutboxCount}`,
           ].join('\n'),
         };
@@ -1246,13 +1297,16 @@ const createEmbeddedWecomRpc = (): RouterRpc => ({
  * multiple locations can load this plugin, so the adapter is a process-wide
  * singleton whose RPC always uses the latest live plugin context.
  */
-const startEmbeddedWecom = (ctx: PluginContext, runtime: ReturnType<typeof createRouterRuntime>): void => {
+const startEmbeddedWecom = (
+  ctx: PluginContext,
+  runtime: ReturnType<typeof createRouterRuntime>,
+  wecomConfig: WecomConfig | null,
+): void => {
   const state = wecomState();
   state.ctx = ctx;
   state.runtime = runtime;
   if (state.adapter) return;
   try {
-    const wecomConfig = loadWecomConfig();
     if (!wecomConfig) return;
     const wecomLogger: WecomLogger = {
       info: (message) => console.log(`[opencode-router:wecom] ${message}`),
@@ -1287,7 +1341,13 @@ const startEmbeddedWecom = (ctx: PluginContext, runtime: ReturnType<typeof creat
 export default {
   id: PLUGIN_ID,
   setup: async (ctx: PluginContext) => {
-    const runtime = createRouterRuntime(ctx);
+    let wecomConfig: WecomConfig | null = null;
+    try {
+      wecomConfig = loadWecomConfig();
+    } catch (error) {
+      console.error(`[opencode-router] failed to load WeCom config: ${errorOf(error)}`);
+    }
+    const runtime = createRouterRuntime(ctx, { btwDefault: wecomConfig?.btwDefault ?? false });
 
     await ctx.agent.transform((editor) => {
       editor.update(ROUTER_AGENT_ID, (config) => {
@@ -1334,7 +1394,7 @@ export default {
 
     const controller = runtime.startEventLoop();
     void runtime.flushPendingWakes();
-    startEmbeddedWecom(ctx, runtime);
+    startEmbeddedWecom(ctx, runtime, wecomConfig);
 
     return () => {
       controller.abort();

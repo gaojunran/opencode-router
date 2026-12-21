@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
 import { createWecomAdapter, extractChatCommand, type RouterRpc, type WecomClientLike } from '../channels/wecom/src/adapter.ts';
+import { loadWecomConfig } from '../channels/wecom/src/config.ts';
 import { formatWecomInbound } from '../channels/wecom/src/format.ts';
 import { splitUtf8, WeComWsClient, type WecomLogger, type WsFrame } from '../channels/wecom/src/ws-client.ts';
 
@@ -87,7 +88,25 @@ describe('wecom chat command extraction', () => {
     expect(extractChatCommand('@bot /detach')).toBe('/detach');
     expect(extractChatCommand('/btw 看一下这个函数')).toBe('/btw 看一下这个函数');
     expect(extractChatCommand('@junran 的小助手 /btw explore this')).toBe('/btw explore this');
+    expect(extractChatCommand('/main')).toBe('/main');
+    expect(extractChatCommand('@bot /main')).toBe('/main');
     expect(extractChatCommand('hello /attach ses_123')).toBeNull();
+  });
+});
+
+describe('wecom config', () => {
+  test('btwDefault defaults to false and reads file or env override', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'opencode-router-wecom-config-'));
+    dirs.push(dir);
+    const path = join(dir, 'wecom.json');
+    writeFileSync(path, JSON.stringify({ botId: 'bot', secret: 'secret' }));
+    const base = loadWecomConfig({ OPENCODE_ROUTER_WECOM_CONFIG: path });
+    expect(base?.btwDefault).toBe(false);
+
+    writeFileSync(path, JSON.stringify({ botId: 'bot', secret: 'secret', btwDefault: true }));
+    expect(loadWecomConfig({ OPENCODE_ROUTER_WECOM_CONFIG: path })?.btwDefault).toBe(true);
+    expect(loadWecomConfig({ OPENCODE_ROUTER_WECOM_CONFIG: path, WECOM_BTW_DEFAULT: 'false' })?.btwDefault).toBe(false);
+    expect(loadWecomConfig({ OPENCODE_ROUTER_WECOM_CONFIG: path, WECOM_BTW_DEFAULT: '1' })?.btwDefault).toBe(true);
   });
 });
 
@@ -228,6 +247,21 @@ describe('wecom adapter', () => {
 
       await adapter.handleFrame({
         cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_cmd_main' },
+        body: {
+          msgid: 'm_cmd_main',
+          chatid: 'chat:1',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: '@bot /main' },
+        },
+      });
+      expect(fake.commandCalls[3]).toEqual({ chatId: 'chat:1', text: '/main', messageId: 'm_cmd_main' });
+      expect(fake.sentMarkdown).toHaveLength(4);
+
+      await adapter.handleFrame({
+        cmd: 'aibot_msg_callback',
         headers: { req_id: 'cb_normal' },
         body: {
           msgid: 'm_normal',
@@ -238,7 +272,7 @@ describe('wecom adapter', () => {
           text: { content: '普通消息 /attach 不算命令' },
         },
       });
-      expect(fake.commandCalls).toHaveLength(3);
+      expect(fake.commandCalls).toHaveLength(4);
       expect(fake.inboundCalls).toHaveLength(1);
     } finally {
       adapter.stop();

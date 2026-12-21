@@ -6,6 +6,7 @@ import {
   SCHEMA_VERSION,
   type BindingRow,
   type BindingSummary,
+  type ChatMode,
   type OutboxRow,
   type OutboxStatus,
   type WakeRow,
@@ -52,6 +53,12 @@ CREATE TABLE IF NOT EXISTS wakes (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at INTEGER NOT NULL,
   delivered_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS chat_modes (
+  chat_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('normal', 'btw')),
+  updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
@@ -109,9 +116,12 @@ const migrate = (db: DatabaseSync): void => {
     const hasLegacyTables = ['bindings', 'outbox', 'tasks'].some((name) => tables.has(name));
     if (version === SCHEMA_VERSION) {
       db.exec(SCHEMA_SQL);
+    } else if (version === 2) {
+      db.exec(SCHEMA_SQL);
+      db.prepare('UPDATE schema_version SET version = ? WHERE id = 1').run(SCHEMA_VERSION);
     } else if (version !== null || hasLegacyTables || hasVersionTable) {
       // v1 router-first databases and unversioned legacy tables are intentionally discarded.
-      db.exec('DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;');
+      db.exec('DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS chat_modes; DROP TABLE IF EXISTS schema_version;');
       db.exec(SCHEMA_SQL);
       db.prepare('INSERT INTO schema_version (id, version) VALUES (1, ?)').run(SCHEMA_VERSION);
     } else {
@@ -226,6 +236,7 @@ export const deleteBinding = (db: DatabaseSync, id: string): void => {
   try {
     db.prepare("DELETE FROM outbox WHERE binding_id = ? AND status = 'pending'").run(id);
     db.prepare('DELETE FROM wakes WHERE binding_id = ?').run(id);
+    db.prepare('DELETE FROM chat_modes WHERE chat_id = (SELECT chat_id FROM bindings WHERE id = ?)').run(id);
     db.prepare('DELETE FROM bindings WHERE id = ?').run(id);
     db.exec('COMMIT');
   } catch (error) {
@@ -244,6 +255,22 @@ export const updateBindingLastActive = (db: DatabaseSync, id: string, at: number
 
 export const updateBindingDirectory = (db: DatabaseSync, id: string, directory: string): void => {
   db.prepare('UPDATE bindings SET directory = ?, updated_at = ? WHERE id = ?').run(directory, Date.now(), id);
+};
+
+export const getChatMode = (db: DatabaseSync, chatId: string): ChatMode | null => {
+  const row = db.prepare('SELECT mode FROM chat_modes WHERE chat_id = ?').get(chatId) as { mode?: unknown } | undefined;
+  return row?.mode === 'normal' || row?.mode === 'btw' ? row.mode : null;
+};
+
+export const setChatMode = (db: DatabaseSync, chatId: string, mode: ChatMode): void => {
+  db.prepare(`
+    INSERT INTO chat_modes (chat_id, mode, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(chat_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at
+  `).run(chatId, mode, Date.now());
+};
+
+export const deleteChatMode = (db: DatabaseSync, chatId: string): void => {
+  db.prepare('DELETE FROM chat_modes WHERE chat_id = ?').run(chatId);
 };
 
 export const listBindingSummaries = (db: DatabaseSync): BindingSummary[] => {

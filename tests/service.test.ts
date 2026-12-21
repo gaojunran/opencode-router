@@ -104,7 +104,7 @@ describe('router extension service', () => {
     drift.close();
     const driftPayload = buildBindingsPayload();
     expect(driftPayload.ready).toBe(false);
-    expect(driftPayload.reason).toBe('schema-drift-1-vs-2');
+    expect(driftPayload.reason).toBe('schema-drift-1-vs-3');
     expect(driftPayload.schema.compatible).toBe(false);
     expect(driftPayload.bindings).toEqual([]);
 

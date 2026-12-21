@@ -6,9 +6,11 @@ import { join } from 'node:path';
 import {
   ackOutbox,
   deleteBinding,
+  deleteChatMode,
   drainOutboxRows,
   getBindingByChat,
   getBindingByWorkerSession,
+  getChatMode,
   getOutboxByKey,
   getWakeByKey,
   insertBinding,
@@ -20,6 +22,7 @@ import {
   markWakeDelivered,
   openRouterDb,
   readSchemaVersion,
+  setChatMode,
   updateBindingDirectory,
 } from '../shared/db.ts';
 import { readRouterMetadata, withRouterMetadata, withoutRouterMetadata } from '../shared/metadata.ts';
@@ -127,10 +130,12 @@ describe('router database', () => {
       idempotencyKey: 'worker_reply:ses_worker:msg_1',
       createdAt: 1000,
     });
+    setChatMode(db, 'chat:1', 'normal');
 
     deleteBinding(db, 'bind_1');
 
     expect(getBindingByChat(db, 'chat:1')).toBeNull();
+    expect(getChatMode(db, 'chat:1')).toBeNull();
     expect(listOutbox(db, { status: 'pending' })).toEqual([]);
     expect(listOutbox(db, { status: 'delivered' }).map((row) => row.id)).toEqual(['out_delivered']);
     expect(listPendingWakes(db)).toEqual([]);
@@ -195,7 +200,7 @@ describe('router database', () => {
 });
 
 describe('schema migration', () => {
-  test('drops the removed router-first tables and upgrades to schema version 2', () => {
+  test('drops the removed router-first tables and upgrades to the current schema version', () => {
     const path = tempDb();
     const legacy = new DatabaseSync(path);
     legacy.exec(`
@@ -211,7 +216,44 @@ describe('schema migration', () => {
     expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
     expect(listBindingSummaries(db)).toEqual([]);
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>;
-    expect(tables.map((table) => table.name)).toEqual(['bindings', 'outbox', 'schema_version', 'wakes']);
+    expect(tables.map((table) => table.name)).toEqual(['bindings', 'chat_modes', 'outbox', 'schema_version', 'wakes']);
+    db.close();
+  });
+
+  test('upgrades v2 databases in place without dropping bindings and adds chat modes', () => {
+    const path = tempDb();
+    const v2 = new DatabaseSync(path);
+    v2.exec(`
+      CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL);
+      INSERT INTO schema_version (id, version) VALUES (1, 2);
+      CREATE TABLE bindings (
+        id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL UNIQUE,
+        channel TEXT NOT NULL DEFAULT 'local',
+        chat_title TEXT,
+        router_session_id TEXT NOT NULL UNIQUE,
+        worker_session_id TEXT NOT NULL UNIQUE,
+        directory TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_active_at INTEGER
+      );
+      CREATE TABLE outbox (id TEXT PRIMARY KEY, binding_id TEXT, router_session_id TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, delivered_at INTEGER);
+      CREATE TABLE wakes (id TEXT PRIMARY KEY, binding_id TEXT, router_session_id TEXT NOT NULL, worker_session_id TEXT, text TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, delivered_at INTEGER);
+      INSERT INTO bindings VALUES ('bind_old', 'chat:old', 'wecom', 'Old', 'ses_router_old', 'ses_worker_old', '/tmp/old', 1, 1, 1);
+    `);
+    v2.close();
+
+    const db = openRouterDb({ path });
+    expect(readSchemaVersion(db)).toBe(SCHEMA_VERSION);
+    expect(getBindingByChat(db, 'chat:old')?.workerSessionId).toBe('ses_worker_old');
+    expect(getChatMode(db, 'chat:old')).toBeNull();
+    setChatMode(db, 'chat:old', 'normal');
+    expect(getChatMode(db, 'chat:old')).toBe('normal');
+    setChatMode(db, 'chat:old', 'btw');
+    expect(getChatMode(db, 'chat:old')).toBe('btw');
+    deleteChatMode(db, 'chat:old');
+    expect(getChatMode(db, 'chat:old')).toBeNull();
     db.close();
   });
 
@@ -235,12 +277,12 @@ describe('schema migration', () => {
     const path = tempDb();
     const db = openRouterDb({ path });
     insertBinding(db, binding('bind_1', 'chat:1', 'ses_router', 'ses_worker'));
-    db.exec('UPDATE schema_version SET version = 3 WHERE id = 1');
+    db.exec('UPDATE schema_version SET version = 4 WHERE id = 1');
     db.close();
 
     expect(() => openRouterDb({ path })).toThrow(/newer than supported/);
     const check = new DatabaseSync(path, { readOnly: true });
-    expect((check.prepare('SELECT version FROM schema_version WHERE id = 1').get() as { version: number }).version).toBe(3);
+    expect((check.prepare('SELECT version FROM schema_version WHERE id = 1').get() as { version: number }).version).toBe(4);
     expect((check.prepare('SELECT COUNT(*) AS count FROM bindings').get() as { count: number }).count).toBe(1);
     check.close();
   });

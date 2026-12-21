@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/types.ts
-var SCHEMA_VERSION = 2;
+var SCHEMA_VERSION = 3;
 
 // shared/db.ts
 var SCHEMA_SQL = `
@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS wakes (
   status TEXT NOT NULL DEFAULT 'pending',
   created_at INTEGER NOT NULL,
   delivered_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS chat_modes (
+  chat_id TEXT PRIMARY KEY,
+  mode TEXT NOT NULL CHECK (mode IN ('normal', 'btw')),
+  updated_at INTEGER NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
@@ -106,8 +112,11 @@ var migrate = (db) => {
     const hasLegacyTables = ["bindings", "outbox", "tasks"].some((name) => tables.has(name));
     if (version === SCHEMA_VERSION) {
       db.exec(SCHEMA_SQL);
+    } else if (version === 2) {
+      db.exec(SCHEMA_SQL);
+      db.prepare("UPDATE schema_version SET version = ? WHERE id = 1").run(SCHEMA_VERSION);
     } else if (version !== null || hasLegacyTables || hasVersionTable) {
-      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS schema_version;");
+      db.exec("DROP TABLE IF EXISTS tasks; DROP TABLE IF EXISTS outbox; DROP TABLE IF EXISTS wakes; DROP TABLE IF EXISTS bindings; DROP TABLE IF EXISTS chat_modes; DROP TABLE IF EXISTS schema_version;");
       db.exec(SCHEMA_SQL);
       db.prepare("INSERT INTO schema_version (id, version) VALUES (1, ?)").run(SCHEMA_VERSION);
     } else {
@@ -175,6 +184,7 @@ var deleteBinding = (db, id) => {
   try {
     db.prepare("DELETE FROM outbox WHERE binding_id = ? AND status = 'pending'").run(id);
     db.prepare("DELETE FROM wakes WHERE binding_id = ?").run(id);
+    db.prepare("DELETE FROM chat_modes WHERE chat_id = (SELECT chat_id FROM bindings WHERE id = ?)").run(id);
     db.prepare("DELETE FROM bindings WHERE id = ?").run(id);
     db.exec("COMMIT");
   } catch (error) {
@@ -189,6 +199,19 @@ var updateBindingLastActive = (db, id, at) => {
 };
 var updateBindingDirectory = (db, id, directory) => {
   db.prepare("UPDATE bindings SET directory = ?, updated_at = ? WHERE id = ?").run(directory, Date.now(), id);
+};
+var getChatMode = (db, chatId) => {
+  const row = db.prepare("SELECT mode FROM chat_modes WHERE chat_id = ?").get(chatId);
+  return row?.mode === "normal" || row?.mode === "btw" ? row.mode : null;
+};
+var setChatMode = (db, chatId, mode) => {
+  db.prepare(`
+    INSERT INTO chat_modes (chat_id, mode, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(chat_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at
+  `).run(chatId, mode, Date.now());
+};
+var deleteChatMode = (db, chatId) => {
+  db.prepare("DELETE FROM chat_modes WHERE chat_id = ?").run(chatId);
 };
 var listBindingSummaries = (db) => {
   const rows = db.prepare(`
@@ -417,7 +440,7 @@ ${main}` : main;
 };
 
 // channels/wecom/src/adapter.ts
-var CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw))(?=\s|$)/i;
+var CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw|main))(?=\s|$)/i;
 var extractChatCommand = (text) => {
   const trimmed = text.trim();
   const match = trimmed.match(CHAT_COMMAND_RE);
@@ -624,6 +647,8 @@ ${filename ?? filePath}: ${message}`);
         } else {
           logger.warn(`inboundMessage failed for chat ${inbound.chatId}: ${result.error ?? "unknown error"}`);
         }
+      } else if (result.btw) {
+        logger.info(`btw fork chat=${inbound.chatId} session=${result.forkSessionId ?? "unknown"}`);
       }
     } catch (error) {
       logger.error(`failed to forward inbound message: ${error instanceof Error ? error.message : String(error)}`);
@@ -681,6 +706,18 @@ var pickPositiveNumber = (value, fallback) => {
   const numeric = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isFinite(numeric) && numeric > 0 ? Math.floor(numeric) : fallback;
 };
+var pickBoolean = (value, fallback) => {
+  if (typeof value === "boolean")
+    return value;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (["1", "true", "yes", "on"].includes(normalized))
+      return true;
+    if (["0", "false", "no", "off"].includes(normalized))
+      return false;
+  }
+  return fallback;
+};
 var loadWecomConfig = (env = process.env) => {
   const configPath = pickString(env.OPENCODE_ROUTER_WECOM_CONFIG) || defaultWecomConfigPath();
   const file = readConfigFile(configPath);
@@ -691,13 +728,15 @@ var loadWecomConfig = (env = process.env) => {
   if (!botId || !secret) {
     throw new Error(`missing WeCom botId or secret (check WECOM_BOT_ID/WECOM_BOT_SECRET or ${configPath})`);
   }
+  const rawBtwDefault = typeof env.WECOM_BTW_DEFAULT === "string" && env.WECOM_BTW_DEFAULT.trim() ? env.WECOM_BTW_DEFAULT : file.btwDefault;
   return {
     botId,
     secret,
     wsUrl: pickString(env.WECOM_WS_URL) || pickString(file.wsUrl) || DEFAULT_WS_URL,
     pollIntervalMs: pickPositiveNumber(env.WECOM_POLL_INTERVAL_MS ?? file.pollIntervalMs, 1000),
     heartbeatIntervalMs: pickPositiveNumber(env.WECOM_HEARTBEAT_INTERVAL_MS ?? file.heartbeatIntervalMs, 30000),
-    requestTimeoutMs: pickPositiveNumber(env.WECOM_REQUEST_TIMEOUT_MS ?? file.requestTimeoutMs, 1e4)
+    requestTimeoutMs: pickPositiveNumber(env.WECOM_REQUEST_TIMEOUT_MS ?? file.requestTimeoutMs, 1e4),
+    btwDefault: pickBoolean(rawBtwDefault, false)
   };
 };
 
@@ -1253,7 +1292,9 @@ var RPC_DEFINITION = {
         error: { type: "string" },
         bindingId: { type: "string" },
         routerSessionId: { type: "string" },
-        workerSessionId: { type: "string" }
+        workerSessionId: { type: "string" },
+        btw: { type: "boolean" },
+        forkSessionId: { type: "string" }
       }, ["ok"])
     },
     handleCommand: {
@@ -1267,8 +1308,9 @@ var RPC_DEFINITION = {
   },
   events: {}
 };
-var createRouterRuntime = (ctx) => {
+var createRouterRuntime = (ctx, options = {}) => {
   const db = getDb();
+  const btwDefault = options.btwDefault === true;
   const roleCache = new Map;
   const executions = new Map;
   const pendingWorkerInputs = new Map;
@@ -1308,6 +1350,13 @@ var createRouterRuntime = (ctx) => {
     if (typeof ctx.session.fork === "function")
       return await ctx.session.fork({ sessionID });
     return await forkSessionViaHttp(sessionID);
+  };
+  const effectiveChatMode = (chatId) => getChatMode(db, chatId) ?? (btwDefault ? "btw" : "normal");
+  const setChatModeOverride = (chatId, mode) => {
+    if (mode === (btwDefault ? "btw" : "normal"))
+      deleteChatMode(db, chatId);
+    else
+      setChatMode(db, chatId, mode);
   };
   const wakeRouter = async (binding, text, idempotencyKey) => {
     const existing = insertWake(db, {
@@ -1381,6 +1430,36 @@ var createRouterRuntime = (ctx) => {
       clearSessionState(sessionID);
       await removeForkSession(sessionID);
     }
+  };
+  const runBtw = async (binding, question, messageId) => {
+    let fork;
+    try {
+      fork = await forkWorkerSession(binding.workerSessionId);
+    } catch (error) {
+      return { ok: false, error: `btw_fork_failed: ${errorOf(error)}` };
+    }
+    try {
+      await ctx.session.update({ sessionID: fork.id, archived: true });
+    } catch (error) {
+      await removeForkSession(fork.id);
+      return { ok: false, error: `btw_archive_failed: ${errorOf(error)}` };
+    }
+    const btw = { binding, pending: false };
+    btwSessions.set(fork.id, btw);
+    try {
+      await ctx.session.prompt({
+        sessionID: fork.id,
+        text: question,
+        ...messageId ? { id: deterministicMessageId("btw", messageId) } : {}
+      });
+      btw.pending = true;
+    } catch (error) {
+      btwSessions.delete(fork.id);
+      await removeForkSession(fork.id);
+      return { ok: false, error: `btw_prompt_failed: ${errorOf(error)}` };
+    }
+    updateBindingLastActive(db, binding.id, Date.now());
+    return { ok: true, forkSessionId: fork.id };
   };
   const detachBinding = async (binding) => {
     clearSessionState(binding.routerSessionId);
@@ -1951,6 +2030,19 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
       const binding = getBindingByChat(db, chatId);
       if (!binding)
         return { ok: false, error: "chat_not_bound" };
+      if (effectiveChatMode(chatId) === "btw") {
+        const btw = await runBtw(binding, text, messageId);
+        if (!btw.ok)
+          return { ok: false, error: btw.error };
+        return {
+          ok: true,
+          bindingId: binding.id,
+          routerSessionId: binding.routerSessionId,
+          workerSessionId: binding.workerSessionId,
+          btw: true,
+          forkSessionId: btw.forkSessionId
+        };
+      }
       updateBindingLastActive(db, binding.id, Date.now());
       try {
         await ctx.session.prompt({
@@ -1987,6 +2079,7 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
             "- `/detach` 解除当前会话绑定（保留 worker session）",
             "- `/status` 查看当前绑定状态",
             "- `/btw <question>` 即时 fork 当前 worker 做旁支探索，不向主 worker 追加消息",
+            "- `/main` 回到主 worker 模式（当 btwDefault=true 时退出默认 btw 模式）",
             "- `/help` 显示本帮助"
           ].join(`
 `)
@@ -1994,39 +2087,27 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
       }
       if (command === "/btw") {
         const question = argsText;
-        if (!question)
-          return { ok: false, error: "usage: /btw <question>", reply: "用法：`/btw <问题>`" };
         const binding = getBindingByChat(db, chatId);
         if (!binding)
           return { ok: false, error: "chat_not_bound", reply: "当前会话还没有绑定任何 worker session。" };
-        let fork;
-        try {
-          fork = await forkWorkerSession(binding.workerSessionId);
-        } catch (error) {
-          return { ok: false, error: `btw_fork_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
+        if (!question) {
+          if (!btwDefault)
+            return { ok: false, error: "usage: /btw <question>", reply: "用法：`/btw <问题>`" };
+          setChatModeOverride(chatId, "btw");
+          return { ok: true, reply: "已切换为默认 btw 模式：后续消息会 fork worker 做旁支探索，发送 /main 回到主 worker 模式。" };
         }
-        try {
-          await ctx.session.update({ sessionID: fork.id, archived: true });
-        } catch (error) {
-          await removeForkSession(fork.id);
-          return { ok: false, error: `btw_archive_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
-        }
-        const btw = { binding, pending: false };
-        btwSessions.set(fork.id, btw);
-        try {
-          await ctx.session.prompt({
-            sessionID: fork.id,
-            text: question,
-            ...messageId ? { id: deterministicMessageId("btw", messageId) } : {}
-          });
-          btw.pending = true;
-        } catch (error) {
-          btwSessions.delete(fork.id);
-          await removeForkSession(fork.id);
-          return { ok: false, error: `btw_prompt_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
-        }
+        const btw = await runBtw(binding, question, messageId);
+        if (!btw.ok)
+          return { ok: false, error: btw.error, reply: `fork worker 失败：${btw.error}` };
+        return { ok: true, reply: `正在 fork worker 进行旁支探索（fork session: ${btw.forkSessionId}），完成后返回结果。` };
+      }
+      if (command === "/main") {
+        const binding = getBindingByChat(db, chatId);
+        if (!binding)
+          return { ok: false, error: "chat_not_bound", reply: "当前会话还没有绑定任何 worker session。" };
+        setChatModeOverride(chatId, "normal");
         updateBindingLastActive(db, binding.id, Date.now());
-        return { ok: true, reply: `正在 fork worker 进行旁支探索（fork session: ${fork.id}），完成后返回结果。` };
+        return { ok: true, reply: "已切换回主 worker 模式：后续消息会正常交给 worker。" };
       }
       if (command === "/attach") {
         const sessionID = args.join(" ").trim();
@@ -2067,6 +2148,7 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
           return { ok: true, reply: "当前会话未绑定。发送 /attach ses_xxx 绑定一个 OpenCode session。" };
         }
         const pendingOutboxCount = listBindingSummaries(db).find((item) => item.id === binding.id)?.pendingOutboxCount ?? 0;
+        const mode = effectiveChatMode(chatId);
         return {
           ok: true,
           reply: [
@@ -2074,6 +2156,7 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
             `- worker session: ${binding.workerSessionId}`,
             `- router session: ${binding.routerSessionId}`,
             `- 目录: ${binding.directory ?? "未知"}`,
+            `- 模式: ${mode === "btw" ? "btw（默认 fork worker，/main 切回）" : "main（主 worker）"}`,
             `- 待发送消息: ${pendingOutboxCount}`
           ].join(`
 `)
@@ -2125,14 +2208,13 @@ var createEmbeddedWecomRpc = () => ({
     return await runtime.handlers.handleCommand(input);
   }
 });
-var startEmbeddedWecom = (ctx, runtime) => {
+var startEmbeddedWecom = (ctx, runtime, wecomConfig) => {
   const state = wecomState();
   state.ctx = ctx;
   state.runtime = runtime;
   if (state.adapter)
     return;
   try {
-    const wecomConfig = loadWecomConfig();
     if (!wecomConfig)
       return;
     const wecomLogger = {
@@ -2165,7 +2247,13 @@ var startEmbeddedWecom = (ctx, runtime) => {
 var src_default = {
   id: PLUGIN_ID,
   setup: async (ctx) => {
-    const runtime = createRouterRuntime(ctx);
+    let wecomConfig = null;
+    try {
+      wecomConfig = loadWecomConfig();
+    } catch (error) {
+      console.error(`[opencode-router] failed to load WeCom config: ${errorOf(error)}`);
+    }
+    const runtime = createRouterRuntime(ctx, { btwDefault: wecomConfig?.btwDefault ?? false });
     await ctx.agent.transform((editor) => {
       editor.update(ROUTER_AGENT_ID, (config) => {
         config.system = ROUTER_SYSTEM_PROMPT;
@@ -2208,7 +2296,7 @@ var src_default = {
     }
     const controller = runtime.startEventLoop();
     runtime.flushPendingWakes();
-    startEmbeddedWecom(ctx, runtime);
+    startEmbeddedWecom(ctx, runtime, wecomConfig);
     return () => {
       controller.abort();
     };

@@ -4,5 +4,6 @@
   "wsUrl": "wss://openws.work.weixin.qq.com",
   "pollIntervalMs": 1000,
   "heartbeatIntervalMs": 30000,
-  "requestTimeoutMs": 10000
+  "requestTimeoutMs": 10000,
+  "btwDefault": false
 }
