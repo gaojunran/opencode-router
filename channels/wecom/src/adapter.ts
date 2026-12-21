@@ -34,7 +34,7 @@ export type RouterRpc = {
   handleCommand(input: { chatId: string; text: string; messageId?: string }): Promise<CommandResult>;
 };
 
-const CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help))(?=\s|$)/i;
+const CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw))(?=\s|$)/i;
 
 /**
  * WeCom group text content includes the leading @bot mention (e.g.

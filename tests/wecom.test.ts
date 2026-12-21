@@ -85,6 +85,8 @@ describe('wecom chat command extraction', () => {
     expect(extractChatCommand('@bot /status')).toBe('/status');
     expect(extractChatCommand('@bot /help')).toBe('/help');
     expect(extractChatCommand('@bot /detach')).toBe('/detach');
+    expect(extractChatCommand('/btw 看一下这个函数')).toBe('/btw 看一下这个函数');
+    expect(extractChatCommand('@junran 的小助手 /btw explore this')).toBe('/btw explore this');
     expect(extractChatCommand('hello /attach ses_123')).toBeNull();
   });
 });
@@ -211,6 +213,21 @@ describe('wecom adapter', () => {
 
       await adapter.handleFrame({
         cmd: 'aibot_msg_callback',
+        headers: { req_id: 'cb_cmd_btw' },
+        body: {
+          msgid: 'm_cmd_btw',
+          chatid: 'chat:1',
+          chattype: 'group',
+          from: { userid: 'u1' },
+          msgtype: 'text',
+          text: { content: '@bot /btw 看一下这个函数' },
+        },
+      });
+      expect(fake.commandCalls[2]).toEqual({ chatId: 'chat:1', text: '/btw 看一下这个函数', messageId: 'm_cmd_btw' });
+      expect(fake.sentMarkdown).toHaveLength(3);
+
+      await adapter.handleFrame({
+        cmd: 'aibot_msg_callback',
         headers: { req_id: 'cb_normal' },
         body: {
           msgid: 'm_normal',
@@ -221,7 +238,7 @@ describe('wecom adapter', () => {
           text: { content: '普通消息 /attach 不算命令' },
         },
       });
-      expect(fake.commandCalls).toHaveLength(2);
+      expect(fake.commandCalls).toHaveLength(3);
       expect(fake.inboundCalls).toHaveLength(1);
     } finally {
       adapter.stop();

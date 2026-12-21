@@ -417,7 +417,7 @@ ${main}` : main;
 };
 
 // channels/wecom/src/adapter.ts
-var CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help))(?=\s|$)/i;
+var CHAT_COMMAND_RE = /^(?:@.*?\s+)?(\/(?:attach|detach|status|help|btw))(?=\s|$)/i;
 var extractChatCommand = (text) => {
   const trimmed = text.trim();
   const match = trimmed.match(CHAT_COMMAND_RE);
@@ -1097,15 +1097,16 @@ var ROUTER_PERMISSIONS = [
 ];
 var ROUTER_SYSTEM_PROMPT = `You are the OpenCode Router: the IM-facing layer for one attached worker session.
 
-You receive group-chat messages as user messages, and worker outputs as synthetic messages beginning with [worker reply], [worker failed], or [worker interrupted].
+You receive group-chat messages as user messages, and worker outputs as synthetic messages beginning with [worker reply], [worker failed], or [worker interrupted]. A /btw side question runs in a forked worker session and comes back as [btw reply], [btw failed], or [btw interrupted].
 The worker is a normal coding session: it does not know about IM or any router-specific tool, and it only receives ordinary messages from you.
 
 Your responsibilities:
 - Decide what should happen with each group message. You may answer directly, ignore background chatter, or forward work to the attached worker with router_forward_to_worker.
 - When forwarding, write a clear, self-contained message for the worker. Do not mention IM internals or ask it to call router tools.
 - When a [worker reply] arrives, decide how to present it to the group: summarize or format it to a suitable length and tone. Your final assistant text is what gets sent back to the group as a markdown message.
+- When a [btw reply] arrives, present the side session's answer to the group concisely. Do not forward it to the worker.
 - If the user asks for a file, or the worker produced a file that should be delivered, call router_send_file with the file path (it must be inside the worker directory). You may also send a short markdown message with your final text.
-- When a [worker failed] or [worker interrupted] arrives, explain the failure concisely or stay silent if appropriate.
+- When a [worker failed], [worker interrupted], [btw failed], or [btw interrupted] arrives, explain the failure concisely or stay silent if appropriate.
 - Do not implement coding tasks yourself. You only coordinate and communicate.
 
 If nothing should be sent to the group, produce no final text.`;
@@ -1172,6 +1173,46 @@ var deterministicMessageId = (prefix, key) => {
   const hash = createHash2("sha256").update(key).digest("hex").slice(0, 24);
   return `msg_${prefix}_${hash}`;
 };
+var readCliFlag = (name) => {
+  const args = process.argv.slice(2);
+  for (let index = 0;index < args.length; index++) {
+    const arg = args[index];
+    if (arg === `--${name}`)
+      return args[index + 1] ?? null;
+    if (arg.startsWith(`--${name}=`))
+      return arg.slice(name.length + 3);
+  }
+  return null;
+};
+var resolveOpenCodeBaseUrl = () => {
+  const explicit = process.env.OPENCODE_SERVER_URL?.trim();
+  if (explicit)
+    return explicit.replace(/\/+$/, "");
+  const rawPort = readCliFlag("port") ?? process.env.OPENCODE_SERVER_PORT ?? "4096";
+  const rawHost = readCliFlag("hostname") ?? process.env.OPENCODE_SERVER_HOSTNAME ?? "127.0.0.1";
+  const host = rawHost === "0.0.0.0" ? "127.0.0.1" : rawHost === "::" || rawHost === "[::]" ? "[::1]" : rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+  return `http://${host}:${rawPort}`;
+};
+var forkSessionViaHttp = async (sessionID) => {
+  const password = process.env.OPENCODE_PASSWORD || process.env.OPENCODE_SERVER_PASSWORD || "";
+  const headers = { "content-type": "application/json" };
+  if (password)
+    headers.authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`;
+  const response = await fetch(`${resolveOpenCodeBaseUrl()}/api/session/${encodeURIComponent(sessionID)}/fork`, {
+    method: "POST",
+    headers,
+    body: "{}",
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(`session fork failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+  }
+  const payload = await response.json();
+  if (!payload.data?.id)
+    throw new Error("session fork returned no session id");
+  return payload.data;
+};
 var RPC_DEFINITION = {
   id: RPC_ID,
   methods: {
@@ -1231,6 +1272,7 @@ var createRouterRuntime = (ctx) => {
   const roleCache = new Map;
   const executions = new Map;
   const pendingWorkerInputs = new Map;
+  const btwSessions = new Map;
   const clearSessionState = (sessionID) => {
     executions.delete(sessionID);
     pendingWorkerInputs.delete(sessionID);
@@ -1261,6 +1303,12 @@ var createRouterRuntime = (ctx) => {
     return binding;
   };
   const currentBindingForSession = (sessionID) => getBindingBySession(db, sessionID) ?? getBindingByWorkerSession(db, sessionID);
+  const sessionBindingForEvent = (sessionID) => currentBindingForSession(sessionID) ?? btwSessions.get(sessionID)?.binding ?? null;
+  const forkWorkerSession = async (sessionID) => {
+    if (typeof ctx.session.fork === "function")
+      return await ctx.session.fork({ sessionID });
+    return await forkSessionViaHttp(sessionID);
+  };
   const wakeRouter = async (binding, text, idempotencyKey) => {
     const existing = insertWake(db, {
       id: deterministicMessageId("wake", idempotencyKey),
@@ -1314,9 +1362,30 @@ var createRouterRuntime = (ctx) => {
       return false;
     }
   };
+  const removeForkSession = async (sessionID) => {
+    if (!ctx.session.remove)
+      return;
+    try {
+      await ctx.session.remove({ sessionID });
+    } catch (error) {
+      const message = errorOf(error);
+      if (!/not found/i.test(message))
+        console.error(`[opencode-router] failed to remove btw session ${sessionID}: ${message}`);
+    }
+  };
+  const cleanupBtwSessionsForBinding = async (bindingId) => {
+    for (const [sessionID, btw] of [...btwSessions]) {
+      if (btw.binding.id !== bindingId)
+        continue;
+      btwSessions.delete(sessionID);
+      clearSessionState(sessionID);
+      await removeForkSession(sessionID);
+    }
+  };
   const detachBinding = async (binding) => {
     clearSessionState(binding.routerSessionId);
     clearSessionState(binding.workerSessionId);
+    await cleanupBtwSessionsForBinding(binding.id);
     const removed = await removeRouterSession(binding.routerSessionId);
     if (!removed)
       throw new Error(`router_session_remove_failed: ${binding.routerSessionId}`);
@@ -1324,10 +1393,16 @@ var createRouterRuntime = (ctx) => {
     roleCache.delete(binding.routerSessionId);
   };
   const cleanupDeletedSession = async (sessionID) => {
+    if (btwSessions.has(sessionID)) {
+      btwSessions.delete(sessionID);
+      clearSessionState(sessionID);
+      return;
+    }
     const routerBinding = getBindingBySession(db, sessionID);
     if (routerBinding) {
       clearSessionState(routerBinding.routerSessionId);
       clearSessionState(routerBinding.workerSessionId);
+      await cleanupBtwSessionsForBinding(routerBinding.id);
       deleteBinding(db, routerBinding.id);
       roleCache.delete(routerBinding.routerSessionId);
       return;
@@ -1336,6 +1411,7 @@ var createRouterRuntime = (ctx) => {
     if (workerBinding) {
       clearSessionState(workerBinding.workerSessionId);
       clearSessionState(workerBinding.routerSessionId);
+      await cleanupBtwSessionsForBinding(workerBinding.id);
       deleteBinding(db, workerBinding.id);
       roleCache.delete(workerBinding.routerSessionId);
       removeRouterSession(workerBinding.routerSessionId);
@@ -1553,7 +1629,7 @@ var createRouterRuntime = (ctx) => {
       const state = executions.get(sessionID);
       if (!state)
         return;
-      const binding = currentBindingForSession(sessionID);
+      const binding = sessionBindingForEvent(sessionID);
       if (!binding || state.bindingId !== binding.id)
         return;
       ensureMessage(state, messageID);
@@ -1569,7 +1645,7 @@ var createRouterRuntime = (ctx) => {
       const state = executions.get(sessionID);
       if (!state)
         return;
-      const binding = currentBindingForSession(sessionID);
+      const binding = sessionBindingForEvent(sessionID);
       if (!binding || state.bindingId !== binding.id)
         return;
       const parts = ensureMessage(state, messageID);
@@ -1580,7 +1656,7 @@ var createRouterRuntime = (ctx) => {
       const sessionID = typeof data.sessionID === "string" ? data.sessionID : null;
       if (!sessionID)
         return;
-      const binding = currentBindingForSession(sessionID);
+      const binding = sessionBindingForEvent(sessionID);
       if (!binding)
         return;
       executions.set(sessionID, { bindingId: binding.id, order: [], texts: new Map });
@@ -1620,6 +1696,34 @@ var createRouterRuntime = (ctx) => {
         error: `interrupted: ${reason}`,
         reason
       });
+      return;
+    }
+    const btw = btwSessions.get(sessionID);
+    if (btw) {
+      if (state.bindingId !== btw.binding.id)
+        return;
+      btwSessions.delete(sessionID);
+      if (event.type === "session.execution.succeeded") {
+        const finals = await resolveFinalAssistants(sessionID, state);
+        const cleanedReplies = finals.map((reply) => ({ ...reply, text: stripHarnessTag(reply.text) })).filter((reply) => reply.text.length > 0);
+        if (cleanedReplies.length > 0) {
+          for (const reply of cleanedReplies) {
+            await wakeRouter(btw.binding, `[btw reply]
+${reply.text}`, `btw_reply:${sessionID}:${reply.messageID}`);
+          }
+        } else if (btw.pending) {
+          await wakeRouter(btw.binding, `[btw reply]
+(btw finished without a text reply)`, `btw_empty:${sessionID}:${event.id ?? Date.now()}`);
+        }
+      } else if (event.type === "session.execution.failed") {
+        await wakeRouter(btw.binding, `[btw failed]
+${errorText(data.error)}`, `btw_failed:${sessionID}:${event.id ?? Date.now()}`);
+      } else {
+        const reason = typeof data.reason === "string" ? data.reason : "unknown";
+        await wakeRouter(btw.binding, `[btw interrupted]
+${reason}`, `btw_interrupted:${sessionID}:${event.id ?? Date.now()}`);
+      }
+      await removeForkSession(sessionID);
       return;
     }
     const workerBinding = getBindingByWorkerSession(db, sessionID);
@@ -1867,10 +1971,13 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
     handleCommand: async (input) => {
       const chatId = typeof input.chatId === "string" ? input.chatId.trim() : "";
       const text = typeof input.text === "string" ? input.text.trim() : "";
+      const messageId = typeof input.messageId === "string" && input.messageId.trim() ? input.messageId.trim() : undefined;
       if (!chatId || !text)
         return { ok: false, error: "chatId and text are required", reply: "命令格式错误。" };
-      const [rawCommand, ...args] = text.split(/\s+/);
-      const command = (rawCommand ?? "").toLowerCase();
+      const match = text.match(/^(\/\S+)(?:\s+([\s\S]*))?$/);
+      const command = (match?.[1] ?? "").toLowerCase();
+      const argsText = (match?.[2] ?? "").trim();
+      const args = argsText ? argsText.split(/\s+/) : [];
       if (command === "/help") {
         return {
           ok: true,
@@ -1879,10 +1986,47 @@ ${reason}`, `worker_interrupted:${sessionID}:${event.id ?? Date.now()}`);
             "- `/attach ses_xxx` 绑定当前会话到一个 OpenCode session",
             "- `/detach` 解除当前会话绑定（保留 worker session）",
             "- `/status` 查看当前绑定状态",
+            "- `/btw <question>` 即时 fork 当前 worker 做旁支探索，不向主 worker 追加消息",
             "- `/help` 显示本帮助"
           ].join(`
 `)
         };
+      }
+      if (command === "/btw") {
+        const question = argsText;
+        if (!question)
+          return { ok: false, error: "usage: /btw <question>", reply: "用法：`/btw <问题>`" };
+        const binding = getBindingByChat(db, chatId);
+        if (!binding)
+          return { ok: false, error: "chat_not_bound", reply: "当前会话还没有绑定任何 worker session。" };
+        let fork;
+        try {
+          fork = await forkWorkerSession(binding.workerSessionId);
+        } catch (error) {
+          return { ok: false, error: `btw_fork_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
+        }
+        try {
+          await ctx.session.update({ sessionID: fork.id, archived: true });
+        } catch (error) {
+          await removeForkSession(fork.id);
+          return { ok: false, error: `btw_archive_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
+        }
+        const btw = { binding, pending: false };
+        btwSessions.set(fork.id, btw);
+        try {
+          await ctx.session.prompt({
+            sessionID: fork.id,
+            text: question,
+            ...messageId ? { id: deterministicMessageId("btw", messageId) } : {}
+          });
+          btw.pending = true;
+        } catch (error) {
+          btwSessions.delete(fork.id);
+          await removeForkSession(fork.id);
+          return { ok: false, error: `btw_prompt_failed: ${errorOf(error)}`, reply: `fork worker 失败：${errorOf(error)}` };
+        }
+        updateBindingLastActive(db, binding.id, Date.now());
+        return { ok: true, reply: `正在 fork worker 进行旁支探索（fork session: ${fork.id}），完成后返回结果。` };
       }
       if (command === "/attach") {
         const sessionID = args.join(" ").trim();
@@ -2073,5 +2217,6 @@ var src_default = {
 export {
   createRouterRuntime,
   src_default as default,
+  forkSessionViaHttp,
   stopEmbeddedWecomForTests
 };

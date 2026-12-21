@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerWebSocket } from 'bun';
-import plugin, { createRouterRuntime, stopEmbeddedWecomForTests, type PluginContext } from '../opencode-plugin/src/index.ts';
+import plugin, { createRouterRuntime, forkSessionViaHttp, stopEmbeddedWecomForTests, type PluginContext } from '../opencode-plugin/src/index.ts';
 import { getBindingByChat, getOutboxByKey, insertOutbox, listOutbox, listPendingWakes, openRouterDb } from '../shared/db.ts';
 
 const dirs: string[] = [];
@@ -47,8 +47,11 @@ const createMock = () => {
   const syntheticDelivered: Array<{ sessionID: string; text: string; id?: string }> = [];
   const removed: string[] = [];
   const contexts = new Map<string, unknown[]>();
+  const forks: Array<{ sessionID: string; id: string }> = [];
   let routerCounter = 0;
+  let forkCounter = 0;
   let syntheticShouldFail = false;
+  let forkShouldFail = false;
   let contextHook: ((event: { sessionID: string; tools: Record<string, unknown> }) => Promise<void> | void) | null = null;
   let executeHook: ((event: { tool: string; sessionID: string; agent: string }) => Promise<void> | void) | null = null;
   let commands: Array<Record<string, any>> = [];
@@ -108,6 +111,16 @@ const createMock = () => {
         syntheticDelivered.push(input);
         return { id: input.id ?? 'msg_synthetic' };
       },
+      fork: async ({ sessionID }: { sessionID: string }) => {
+        if (forkShouldFail) throw new Error('fork failed');
+        const parent = sessions.get(sessionID);
+        if (!parent) throw new Error(`Session not found: ${sessionID}`);
+        const id = `ses_fork_${++forkCounter}`;
+        const session = { ...parent, id, title: `${parent.title ?? 'Session'} (fork #${forkCounter})`, time: {} };
+        sessions.set(id, session);
+        forks.push({ sessionID, id });
+        return session;
+      },
       context: async ({ sessionID }: { sessionID: string }) => contexts.get(sessionID) ?? [],
       hook: async (name: string, callback: (event: any) => Promise<void> | void) => {
         if (name === 'context') contextHook = callback;
@@ -165,8 +178,11 @@ const createMock = () => {
       syntheticDelivered,
       removed,
       contexts,
+      forks,
       get syntheticShouldFail() { return syntheticShouldFail; },
       set syntheticShouldFail(value: boolean) { syntheticShouldFail = value; },
+      get forkShouldFail() { return forkShouldFail; },
+      set forkShouldFail(value: boolean) { forkShouldFail = value; },
       get contextHook() { return contextHook; },
       get executeHook() { return executeHook; },
       get commands() { return commands; },
@@ -616,6 +632,116 @@ describe('plugin runtime: chat slash commands', () => {
     const detachAgain = await run('/detach');
     expect(detachAgain.ok).toBe(false);
     expect(detachAgain.error).toBe('chat_not_bound');
+  });
+
+  test('/btw forks the worker, prompts only the fork, routes its reply through router, and removes the fork', async () => {
+    const mock = createMock();
+    const runtime = createRouterRuntime(mock.ctx);
+    const binding = await attach(runtime, 'chat:btw');
+    const run = (text: string, messageId?: string) => runtime.handlers.handleCommand({ chatId: 'chat:btw', text, messageId }) as Promise<{ ok: boolean; reply?: string; error?: string }>;
+
+    const usage = await run('/btw');
+    expect(usage.ok).toBe(false);
+    expect(usage.error).toBe('usage: /btw <question>');
+
+    const started = await run('/btw 看一下 src/index.ts 的实现', 'm_btw_1');
+    expect(started.ok).toBe(true);
+    expect(started.reply).toContain('fork session: ses_fork_1');
+    expect(mock.state.forks).toEqual([{ sessionID: 'ses_worker', id: 'ses_fork_1' }]);
+    expect(mock.state.sessions.get('ses_fork_1')?.time).toMatchObject({ archived: expect.any(Number) });
+    expect(mock.state.prompts).toEqual([
+      { sessionID: 'ses_fork_1', text: '看一下 src/index.ts 的实现', id: expect.stringMatching(/^msg_btw_/) },
+    ]);
+    expect(mock.state.prompts.some((prompt) => prompt.sessionID === 'ses_worker')).toBe(false);
+
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_fork_1' } });
+    await runtime.handleEvent({ type: 'session.step.started', data: { sessionID: 'ses_fork_1', assistantMessageID: 'msg_btw_reply' } });
+    await runtime.handleEvent({ type: 'session.text.ended', data: { sessionID: 'ses_fork_1', assistantMessageID: 'msg_btw_reply', ordinal: 0, text: '§1§ src/index.ts 负责注册 router。' } });
+    mock.state.contexts.set('ses_fork_1', [assistant('msg_btw_reply', '§1§ src/index.ts 负责注册 router。'), idle()]);
+    await runtime.handleEvent({ id: 'evt_btw_1', type: 'session.execution.succeeded', data: { sessionID: 'ses_fork_1' } });
+
+    expect(mock.state.syntheticDelivered[0]).toMatchObject({
+      sessionID: binding.routerSessionId,
+      text: '[btw reply]\nsrc/index.ts 负责注册 router。',
+    });
+    expect(mock.state.sessions.has('ses_fork_1')).toBe(false);
+    expect(mock.state.removed).toContain('ses_fork_1');
+    expect(mock.state.sessions.has('ses_worker')).toBe(true);
+
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: binding.routerSessionId } });
+    await runtime.handleEvent({ type: 'session.step.started', data: { sessionID: binding.routerSessionId, assistantMessageID: 'msg_btw_router' } });
+    await runtime.handleEvent({ type: 'session.text.ended', data: { sessionID: binding.routerSessionId, assistantMessageID: 'msg_btw_router', ordinal: 0, text: 'BTW 回答：它负责注册 router。' } });
+    mock.state.contexts.set(binding.routerSessionId, [assistant('msg_btw_router', 'BTW 回答：它负责注册 router。'), idle()]);
+    await runtime.handleEvent({ id: 'evt_btw_router', type: 'session.execution.succeeded', data: { sessionID: binding.routerSessionId } });
+
+    const outbox = listOutbox(openRouterDb());
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]?.kind).toBe('router_reply');
+    expect(JSON.parse(outbox[0]!.payload).text).toBe('BTW 回答：它负责注册 router。');
+  });
+
+  test('/btw validates binding and cleans up the fork on failure', async () => {
+    const mock = createMock();
+    const runtime = createRouterRuntime(mock.ctx);
+    const run = (text: string) => runtime.handlers.handleCommand({ chatId: 'chat:btw', text }) as Promise<{ ok: boolean; reply?: string; error?: string }>;
+
+    const unbound = await run('/btw 探索一下');
+    expect(unbound.ok).toBe(false);
+    expect(unbound.error).toBe('chat_not_bound');
+
+    await attach(runtime, 'chat:btw');
+    mock.state.forkShouldFail = true;
+    const failedFork = await run('/btw 探索一下');
+    expect(failedFork.ok).toBe(false);
+    expect(failedFork.reply).toContain('fork worker 失败');
+
+    mock.state.forkShouldFail = false;
+    const started = await run('/btw 探索一下');
+    expect(started.ok).toBe(true);
+    await runtime.handleEvent({ type: 'session.execution.started', data: { sessionID: 'ses_fork_1' } });
+    await runtime.handleEvent({ id: 'evt_btw_failed', type: 'session.execution.failed', data: { sessionID: 'ses_fork_1', error: 'boom' } });
+    expect(mock.state.syntheticDelivered[0]?.text).toBe('[btw failed]\nboom');
+    expect(mock.state.sessions.has('ses_fork_1')).toBe(false);
+  });
+});
+
+describe('forkSessionViaHttp', () => {
+  test('calls the local OpenCode fork endpoint with basic auth', async () => {
+    const requests: Array<{ method: string; path: string; auth: string | null; body: string }> = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        requests.push({
+          method: req.method,
+          path: new URL(req.url).pathname,
+          auth: req.headers.get('authorization'),
+          body: await req.text(),
+        });
+        return Response.json({ data: { id: 'ses_fork_http', title: 'Worker main (fork #1)' } });
+      },
+    });
+    const oldUrl = process.env.OPENCODE_SERVER_URL;
+    const oldPassword = process.env.OPENCODE_PASSWORD;
+    const oldServerPassword = process.env.OPENCODE_SERVER_PASSWORD;
+    process.env.OPENCODE_SERVER_URL = `http://127.0.0.1:${server.port}`;
+    process.env.OPENCODE_PASSWORD = 'pw';
+    delete process.env.OPENCODE_SERVER_PASSWORD;
+    try {
+      const fork = await forkSessionViaHttp('ses_worker');
+      expect(fork.id).toBe('ses_fork_http');
+      expect(requests).toEqual([{
+        method: 'POST',
+        path: '/api/session/ses_worker/fork',
+        auth: `Basic ${Buffer.from('opencode:pw').toString('base64')}`,
+        body: '{}',
+      }]);
+    } finally {
+      restoreEnv('OPENCODE_SERVER_URL', oldUrl);
+      restoreEnv('OPENCODE_PASSWORD', oldPassword);
+      restoreEnv('OPENCODE_SERVER_PASSWORD', oldServerPassword);
+      server.stop(true);
+    }
   });
 });
 
